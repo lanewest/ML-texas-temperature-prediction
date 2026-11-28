@@ -1,0 +1,194 @@
+{
+  "schema_version": 1,
+  "feature": "001-model-comparison",
+  "seed": 151,
+  "source": {
+    "publisher": "NOAA NCEI",
+    "dataset": "GHCN daily / daily-summaries",
+    "units": "degrees Celsius",
+    "start_date": "1950-01-01",
+    "end_date": "2025-12-31",
+    "bounds": {
+      "north": 33.079,
+      "west": -99.273,
+      "south": 29.048,
+      "east": -92.0
+    },
+    "expected_sha256": "a0b2d8faf12ffc8705436c5f8a590cc46168135d1dcb1a6c9ff951c498f4bead",
+    "attributes_order": [
+      "measurement",
+      "quality",
+      "source",
+      "observation_time"
+    ]
+  },
+  "preparation": {
+    "schema_version": 1,
+    "chunk_rows": 100000,
+    "staging": "sqlite",
+    "duplicate_policy": "first_input_row",
+    "duplicate_equality": "all_retained_raw_csv_field_strings",
+    "individual_quality": "blank_nonnumeric_nonfinite_sentinel_or_nonblank_quality_flag_is_missing",
+    "sentinel": -9999,
+    "inconsistent_extrema": "both_missing_retain_metadata",
+    "unknown_timing": "continue_retrospective_with_counts_and_limitation",
+    "malformed_identity_or_schema": "fail",
+    "source_immutability": true
+  },
+  "features": {
+    "schema_version": 1,
+    "columns": [
+      "TMIN",
+      "TMAX",
+      "tmin_lag_1d",
+      "tmax_lag_1d",
+      "tmin_lag_2d",
+      "tmax_lag_2d",
+      "tmin_lag_3d",
+      "tmax_lag_3d",
+      "season_sin",
+      "season_cos",
+      "LATITUDE",
+      "LONGITUDE",
+      "ELEVATION"
+    ],
+    "dtype": "float32",
+    "seasonal_year_days": 365.2425,
+    "lag_match": "same_station_exact_calendar_date",
+    "missing_location": "fold_local_ridge_imputation_or_boosting_native_missing"
+  },
+  "availability": {
+    "experiment": "retrospective_after_issue_day_summary_available",
+    "training_rule": "target_date_strictly_before_fixed_first_issue_day",
+    "publication_availability_verified": false
+  },
+  "folds": [
+    {
+      "id": "fold1",
+      "train_start": "1950-01-01",
+      "train_target_end": "1999-12-30",
+      "first_issue_day": "1999-12-31",
+      "evaluation_start": "2000-01-01",
+      "evaluation_end": "2004-12-31"
+    },
+    {
+      "id": "fold2",
+      "train_start": "1950-01-01",
+      "train_target_end": "2004-12-30",
+      "first_issue_day": "2004-12-31",
+      "evaluation_start": "2005-01-01",
+      "evaluation_end": "2009-12-31"
+    },
+    {
+      "id": "fold3",
+      "train_start": "1950-01-01",
+      "train_target_end": "2009-12-30",
+      "first_issue_day": "2009-12-31",
+      "evaluation_start": "2010-01-01",
+      "evaluation_end": "2015-12-31"
+    }
+  ],
+  "eligibility": {
+    "fit": "finite_target_and_current_tmax",
+    "score": "finite_target_and_current_tmax",
+    "other_predictors": "finite_or_nan",
+    "common_keys": "all_candidates_per_fold"
+  },
+  "ridge": {
+    "alphas": [
+      1,
+      10,
+      100
+    ],
+    "imputer": {
+      "strategy": "median",
+      "keep_empty_features": true,
+      "add_indicator": true
+    },
+    "scale": true,
+    "solver": "cholesky",
+    "fit_intercept": true
+  },
+  "boosting": {
+    "loss": "squared_error",
+    "early_stopping": false,
+    "warm_start": false,
+    "categorical_features": null,
+    "random_state": 151,
+    "max_bins": 255,
+    "min_samples_leaf": 20,
+    "max_depth": null,
+    "candidates": [
+      {
+        "id": "GB1",
+        "learning_rate": 0.1,
+        "max_iter": 100,
+        "max_leaf_nodes": 15,
+        "l2_regularization": 1
+      },
+      {
+        "id": "GB2",
+        "learning_rate": 0.05,
+        "max_iter": 200,
+        "max_leaf_nodes": 15,
+        "l2_regularization": 1
+      },
+      {
+        "id": "GB3",
+        "learning_rate": 0.1,
+        "max_iter": 150,
+        "max_leaf_nodes": 31,
+        "l2_regularization": 1
+      }
+    ]
+  },
+  "pilot": {
+    "fold": "fold1",
+    "candidates": [
+      "persistence",
+      "ridge10",
+      "GB1"
+    ],
+    "projection_contingency": 1.25
+  },
+  "resources": {
+    "workers": 1,
+    "openmp_threads": 4,
+    "blas_threads": 1,
+    "rss_sample_seconds": 0.1,
+    "max_tree_rss_bytes": 10737418240,
+    "min_available_memory_bytes": 3221225472,
+    "min_free_staging_bytes": 10737418240,
+    "max_cell_seconds": 5400,
+    "max_projected_budget_seconds": 28800,
+    "automatic_sampling": false
+  },
+  "selection": {
+    "scope": "within_model_family",
+    "criterion": "pooled_unrounded_mae",
+    "mae_tolerance": 0,
+    "tie_breakers": [
+      "total_fit_seconds",
+      "candidate_id"
+    ],
+    "final_test_access": false
+  },
+  "reference_baseline": {
+    "path": "reports/baseline_report.json",
+    "scored_rows": [
+      405358,
+      435274,
+      533655
+    ],
+    "mae_c_rounded_5": [
+      2.59111,
+      2.71761,
+      2.70664
+    ]
+  },
+  "outputs": {
+    "prediction_tables": "ignored_data",
+    "compact_reports": "reports",
+    "persist_fitted_models": false
+  }
+}
