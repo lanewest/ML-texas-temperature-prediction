@@ -6,8 +6,8 @@ Central and eastern Texas into Louisiana, covering 1950–2025.
 This CS 4347 project compares persistence, ridge regression, and histogram-based
 gradient boosting. The complete tuning comparison includes 18 learned fits and
 three persistence evaluations across three expanding chronological folds.
-Expanded histories, feature selection/PCA, confirmation, and final testing follow
-in later features.
+Historical experiments extend this comparison with additional lags, rolling
+statistics, feature selection and PCA. Final testing is reserved for a later feature.
 
 ## Verified results
 
@@ -32,7 +32,8 @@ Each candidate scored the same 1,374,287 rows across the three folds.
 
 Provisional family selections are ridge **ridge1** and boosting
 **GB3**, ranked by unrounded aggregate MAE. These are tuning
-results; no 2016–2020 confirmation or 2021–2025 final-test scores were computed.
+results from the initial comparison. Historical experiments and their validation
+are documented below; 2021–2025 final-test scores remain reserved.
 See the [comparison report](reports/phase8/9184703013e994e6b1aaad1f6b8ebf0e2e5cc33a6fa89c313257fc6a32b5b87b/comparison.md),
 [full-precision results](reports/phase8/9184703013e994e6b1aaad1f6b8ebf0e2e5cc33a6fa89c313257fc6a32b5b87b/comparison.json), and
 [acceptance evidence](reports/feature001_acceptance.json).
@@ -95,7 +96,7 @@ sidecars, forecasting examples, provenance, and `preparation_manifest.json`.
 Optional `--audit-only` needs its own output directory and cannot provide accepted
 modeling input. A changed implementation needs a new preparation directory.
 
-The current completed experiment ID is `9184703013e994e6b1aaad1f6b8ebf0e2e5cc33a6fa89c313257fc6a32b5b87b`.
+The feature001 completed experiment ID is `9184703013e994e6b1aaad1f6b8ebf0e2e5cc33a6fa89c313257fc6a32b5b87b`.
 Detailed keys, predictions, and station tables stay in ignored `data/`; compact
 JSON/Markdown reports are under `reports/<experiment_id>/`. Failed/interrupted
 attempts retain diagnostics. Resume verifies identity and artifact hashes, reuses
@@ -181,13 +182,120 @@ python scripts/merge_downloads.py \
 python scripts/prepare_forecasts.py \
   data/raw/daily_temperatures_combined.csv.gz \
   --config configs/model_comparison.json \
-  --output data/processed/001-prepared-convergence --resume
+  --output data/processed/source-rebuild
 ```
 
 NOAA may revise historical observations. Rerunning downloads later can produce
 different counts from the recorded snapshot. Temperatures requested through the
 API are in degrees Celsius. Quality flags are retained and flagged measurements
 are excluded by the downloader.
+
+## Historical feature experiments
+
+The history pipeline compares the compact 13 predictors with 88 expanded
+predictors: 77 temperature values, six coverage counts and five seasonal/location
+values. The expanded temperature block includes exact lags 1–30, backward
+7/14/30-day means and population standard deviations, daily range and changes.
+Windows require 6/12/24 usable observations and include the issue day.
+
+Five representations (compact, expanded, correlation-selected, PCA90 and PCA95)
+are compared with training starting in 1950 or 1980. Three shared-date folds give
+30 learned fits and three shared persistence cells. Selection and PCA use only
+training temperatures; coverage and context remain outside dimensionality
+reduction. Training-empty native/context columns become recorded zero constants;
+other missing values stay native. PCA uses training medians, scaling and float64
+covariance eigendecomposition, with float32 model inputs.
+
+The completed tuning matrix scored the same **1,374,287 examples** for every
+candidate. The selected pipeline is **expanded_1950**, with 88 predictors and
+training beginning in 1950. The selector retained every column in every fold.
+PCA reduced input dimensions but increased MAE relative to compact boosting;
+the 1980-start history also increased error in each representation.
+
+| Candidate | Pooled MAE, °C | Skill vs persistence | Inputs by fold | Fit seconds |
+|---|---:|---:|---|---:|
+| persistence | 2.676035 | 0.00% | 1/1/1 | 0.0 |
+| compact_1950 | 2.429895 | 9.20% | 13/13/13 | 47.8 |
+| expanded_1950 | 2.415952 | 9.72% | 88/88/88 | 194.5 |
+| selected_1950 | 2.415952 | 9.72% | 88/88/88 | 214.2 |
+| pca90_1950 | 2.565834 | 4.12% | 26/26/27 | 118.4 |
+| pca95_1950 | 2.549025 | 4.75% | 38/39/39 | 159.1 |
+| compact_1980 | 2.447739 | 8.53% | 13/13/13 | 22.0 |
+| expanded_1980 | 2.436984 | 8.93% | 88/88/88 | 91.0 |
+| selected_1980 | 2.436984 | 8.93% | 88/88/88 | 100.4 |
+| pca90_1980 | 2.599115 | 2.87% | 27/27/27 | 57.1 |
+| pca95_1980 | 2.586673 | 3.34% | 40/40/40 | 81.4 |
+
+Fit time includes training transformations and estimator fitting. All 30 learned
+fits and three persistence cells completed without retries or budget revisions.
+The pilot projected 30.6 minutes including its 25% contingency; the maximum
+sampled RSS across tuning was 6.09 GiB. Full-precision metrics, bias, RMSE,
+prediction costs and per-cell resources are in the local
+[ablation report](reports/e1c783b12dba5c3f1445eadc7ba8db99d5ea63cf99baa792229f9b7b9b38396a/ablation.md).
+
+Confirmation evaluated the frozen expanded_1950 pipeline and persistence once
+on **416,872 identical examples** from 2016–2020. Training targets ended on
+2015-12-30, before the fixed first forecast issue day, 2015-12-31.
+
+| Confirmation method | MAE, °C | RMSE, °C | Bias, °C | MAE improvement |
+|---|---:|---:|---:|---:|
+| Persistence | 2.723440 | 4.010227 | -0.002532 | 0.00% |
+| Expanded boosting, 1950 start | 2.429102 | 3.371081 | -0.066202 | 10.81% |
+
+The single exposure journal records reservation, verified population binding,
+running and completion. Both confirmation cells passed resource and independent
+saved-error checks. The [confirmation report](reports/e1c783b12dba5c3f1445eadc7ba8db99d5ea63cf99baa792229f9b7b9b38396a/confirmation.json),
+[selected configuration](reports/e1c783b12dba5c3f1445eadc7ba8db99d5ea63cf99baa792229f9b7b9b38396a/selected_configuration.json) and
+[acceptance evidence](reports/e1c783b12dba5c3f1445eadc7ba8db99d5ea63cf99baa792229f9b7b9b38396a/acceptance.json) are local generated files.
+No 2021–2025 scores or refit through 2020 were produced. The history experiment ID
+is `e1c783b12dba5c3f1445eadc7ba8db99d5ea63cf99baa792229f9b7b9b38396a`.
+
+Prepare a compatible history checkpoint, then run the nine-cell pilot:
+
+```bash
+python scripts/prepare_history.py \
+  --preparation-manifest data/processed/001-prepared-convergence/preparation_manifest.json \
+  --reference-run data/experiments/9184703013e994e6b1aaad1f6b8ebf0e2e5cc33a6fa89c313257fc6a32b5b87b \
+  --config configs/history_experiments.json --output data/processed/002-history-final
+
+python scripts/run_history_experiments.py \
+  --history-manifest data/processed/002-history-final/history_manifest.json \
+  --reference-run data/experiments/9184703013e994e6b1aaad1f6b8ebf0e2e5cc33a6fa89c313257fc6a32b5b87b \
+  --config configs/history_experiments.json --output data/experiments \
+  --reports-output reports --stage pilot
+```
+
+After a passing pilot, repeat the runner with `--stage full --resume`, then
+`--stage summarize --resume`, `--stage freeze --resume` and
+`--stage confirm --resume`. Preparation also supports `--resume` for an existing
+matching checkpoint. History manifests identify immutable attempt-local files;
+consumers resolve those paths instead of assuming root-level Parquet files.
+
+The pilot retains the original model settings and profiles full-history expanded
+and PCA95 cells at the largest tuning fold. Limits remain one worker, four OpenMP
+threads, one BLAS thread, 10 GiB sampled RSS, 3 GiB available RAM, 10 GiB free disk,
+90 minutes per cell and an eight-hour projection with 25% contingency. A resource
+failure blocks dependent execution; the pipeline does not silently sample or omit
+candidates. Completed pilot cells are part of the 33-cell matrix and are reused.
+
+Freeze ranks only three-fold-complete candidates by unrounded pooled MAE, then
+fit time for exact ties and candidate ID. Confirmation evaluates only that frozen
+pipeline and persistence on 2016–2020. A durable exposure reservation precedes
+confirmation population construction, and a verified population binding precedes
+scoring. Identical retries retain the exposure history; completed confirmation is
+reused without rescoring. This feature neither refits through 2020 nor scores
+2021–2025; final evaluation follows separately.
+
+Saved-report rendering retains original fit provenance and writes reporter
+provenance separately. A changed runtime may use `--stage summarize --resume`
+with a fresh `--reports-output` path; fitting and confirmation require a matching
+scientific runtime and history checkpoint.
+
+Local reports include ablation, station/season context, timing feasibility,
+confirmation, the selected configuration and independently recomputed acceptance
+checks. The current source has no observation clocks, so a timing subset cannot
+establish consistent reporting or publication availability. Forecasting retains
+the documented retrospective daily-summary assumption.
 
 ## Repository and next work
 
@@ -198,9 +306,8 @@ proposal, specification, and agent documents remain local and ignored, including
 report remains tracked. Links to other reports refer to local generated files.
 Required course documents are packaged separately.
 
-Next steps include expanded historical features, feature selection and PCA
-comparisons, followed by confirmation and final evaluation. Reserve
-2021–2025 until model choices are fixed.
+Next comes final evaluation of the frozen selected pipeline on 2021–2025, after
+refitting through the permitted 2020 cutoff. Keep those outcomes out of tuning.
 
 ## Data source
 
