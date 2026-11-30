@@ -3,7 +3,7 @@ import os
 for k,v in {'OMP_NUM_THREADS':'4','OPENBLAS_NUM_THREADS':'1','MKL_NUM_THREADS':'1','VECLIB_MAXIMUM_THREADS':'1'}.items():os.environ.setdefault(k,v)
 import argparse,sys,json,uuid,signal
 from pathlib import Path
-from forecasting.artifacts import ROOT,WorkflowError,read_json,atomic_json,provenance,hash_object,run_lock,validate_manifest,publish_manifest,thread_env
+from forecasting.artifacts import ROOT,WorkflowError,read_json,atomic_json,provenance,hash_object,run_lock,validate_manifest,publish_manifest,thread_env,assert_worker_stopped
 from forecasting.history_config import load_history_config
 from forecasting.history import resolve_parent,build_history
 from forecasting.history_experiments import supervised_history_worker
@@ -19,6 +19,7 @@ def prepare(args):
             if (out/'history_manifest.json').exists():
                 validate_manifest(out/'history_manifest.json',identity)
                 return {'status':'completed','identity':identity,'output':str(out),'reused':True}
+            for attempt in out.glob('attempts/*'):assert_worker_stopped(attempt)
             for p in out.glob('attempts/*/request.json'):
                 if read_json(p)['identity']!=identity:raise WorkflowError('Incompatible incomplete history identity',2,'identity_mismatch')
         attempt=out/'attempts'/uuid.uuid4().hex;attempt.mkdir(parents=True)
