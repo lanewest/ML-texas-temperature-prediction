@@ -204,10 +204,10 @@ def thread_env(resources):
 
 def preflight(resources,path):
     memory=psutil.virtual_memory()
-    path=Path(path)
+    requested=Path(path).resolve();path=requested
     while not path.exists():path=path.parent
     measured={'machine_memory_bytes':memory.total,'available_memory_bytes':memory.available,
-              'free_staging_bytes':psutil.disk_usage(str(path)).free,'units':'bytes'}
+              'free_staging_bytes':psutil.disk_usage(str(path)).free,'units':'bytes','requested_staging_path':str(requested),'checked_staging_path':str(path)}
     reason=None
     if measured['available_memory_bytes']<resources['min_available_memory_bytes']:reason='preflight_memory'
     elif measured['free_staging_bytes']<resources['min_free_staging_bytes']:reason='preflight_disk'
@@ -252,8 +252,10 @@ def terminate_tree(proc):
         try:proc.wait(timeout=5)
         except subprocess.TimeoutExpired:proc.kill();proc.wait()
 
-def supervise(command,resources,cwd=None):
+def supervise(command,resources,cwd=None,ownership_path=None,staging_path=None):
     start=time.monotonic();peak=None;reason=None;proc=None;measured=None
+    partial_path=Path(ownership_path).parent/'resources.partial.json' if ownership_path is not None else None
+    next_snapshot=start;can_write_partial=False
     def record():
         return {'elapsed_seconds':time.monotonic()-start,'sampled_peak_rss_bytes':peak,
                 'sample_interval_seconds':resources['rss_sample_seconds'],'scope':'supervisor_and_worker_tree',
@@ -261,8 +263,22 @@ def supervise(command,resources,cwd=None):
                 'preflight':measured,'limits':resources,'termination_reason':reason,
                 'returncode':proc.returncode if proc is not None else None}
     try:
-        measured=preflight(resources,cwd or ROOT)
-        proc=subprocess.Popen(command,cwd=cwd,env=thread_env(resources),stdout=subprocess.PIPE,text=True,start_new_session=True)
+        if ownership_path is not None:assert_worker_stopped(Path(ownership_path).parent)
+        can_write_partial=True
+        measured=preflight(resources,staging_path if staging_path is not None else cwd or ROOT)
+        if partial_path:atomic_json(partial_path,{'status':'running',**record()})
+        launch_command=command
+        ownership=None
+        if ownership_path is not None:
+            ownership_path=Path(ownership_path)
+            ownership={'schema_version':1,'phase':'launching','token':uuid.uuid4().hex,'supervisor':process_identity(),'worker':None,'process_group':None,'command_sha256':hash_object(command)}
+            atomic_json(ownership_path,ownership)
+            launch_command=[sys.executable,str(Path(__file__).resolve()),'--owned-worker',str(ownership_path.resolve()),ownership['token'],*command]
+        proc=subprocess.Popen(launch_command,cwd=cwd,env=thread_env(resources),stdout=subprocess.PIPE,text=True,start_new_session=True)
+        if ownership is not None:
+            worker={'host':socket.gethostname(),'pid':proc.pid,'created':psutil.Process(proc.pid).create_time()}
+            ownership.update(phase='released',worker=worker,process_group=proc.pid)
+            atomic_json(ownership_path,ownership)
         while proc.poll() is None:
             try:
                 parent=psutil.Process(proc.pid)
@@ -274,12 +290,15 @@ def supervise(command,resources,cwd=None):
                 peak=max(peak or 0,rss)
             except psutil.NoSuchProcess:pass
             except (PermissionError,psutil.AccessDenied) as e:raise WorkflowError('Process-tree monitoring unavailable; run in an authorized execution environment',4,'monitor_unavailable') from e
+            if partial_path and time.monotonic()>=next_snapshot:
+                atomic_json(partial_path,{'status':'running',**record()});next_snapshot=time.monotonic()+1
             if peak is not None and peak>resources['max_tree_rss_bytes']:reason='rss_limit'
             if time.monotonic()-start>resources['max_cell_seconds']:reason='time_limit'
             if reason:
                 terminate_tree(proc);raise ResourceFailure(record())
             time.sleep(resources['rss_sample_seconds'])
         stdout=proc.communicate()[0]
+        if partial_path:atomic_json(partial_path,{'status':'completed' if proc.returncode==0 else 'failed',**record()})
         return proc.returncode,stdout,record()
     except BaseException as e:
         previous=getattr(e,'record',{}) or {}
@@ -289,6 +308,7 @@ def supervise(command,resources,cwd=None):
             terminate_tree(proc)
             if proc.stdout is not None:proc.stdout.close()
         e.record=record()
+        if partial_path and can_write_partial:atomic_json(partial_path,{'status':'interrupted' if reason in ['sigint','sigterm'] else 'failed',**e.record})
         raise
 
 class ResourceFailure(WorkflowError):
@@ -305,6 +325,7 @@ def recover_attempt(attempt,identity):
         result={**status,'status':'completed'}
         if result!=status:atomic_json(attempt/'status.json',result)
         return result
+    assert_worker_stopped(attempt)
     if status.get('status')=='running':
         owner=status.get('owner')
         if not owner or owner.get('host')!=socket.gethostname():raise WorkflowError('Cannot establish ownership of incomplete attempt',2,'lock_conflict')
@@ -317,3 +338,64 @@ def recover_attempt(attempt,identity):
     if status.get('status')=='completed':raise WorkflowError('Completed attempt lacks acceptance marker')
     if status.get('status')=='deferred' and not status.get('reason'):raise WorkflowError('Deferred attempt needs a reason')
     return status
+
+
+def identity_alive(owner):
+    if owner.get('host')!=socket.gethostname():raise WorkflowError('Worker ownership belongs to another host',2,'lock_conflict')
+    try:
+        process=psutil.Process(owner['pid'])
+        return process.create_time()==owner['created'] and process.status()!=psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:return False
+    except (psutil.AccessDenied,KeyError) as e:raise WorkflowError('Cannot verify worker ownership',2,'lock_conflict') from e
+
+
+def owned_group_alive(record):
+    """A surviving group member blocks retry; recovery never kills unknown PIDs."""
+    group=record.get('process_group')
+    if os.name!='posix' or group is None:return False
+    for process in psutil.process_iter(['pid','status']):
+        try:
+            if process.info['status']!=psutil.STATUS_ZOMBIE and os.getpgid(process.pid)==group:return True
+        except (psutil.NoSuchProcess,ProcessLookupError):continue
+        except (PermissionError,psutil.AccessDenied) as e:raise WorkflowError('Cannot establish stopped worker group',2,'lock_conflict') from e
+    return False
+
+
+def assert_worker_stopped(attempt):
+    path=Path(attempt)/'worker_ownership.json'
+    if not path.exists():return  # Original feature001 attempts remain readable.
+    try:
+        record=read_json(path)
+        if not isinstance(record,dict) or record.get('schema_version')!=1 or record.get('phase') not in ['launching','released']:raise ValueError('invalid schema/phase')
+        supervisor=record['supervisor']
+        if not isinstance(supervisor,dict) or not all(k in supervisor for k in ['host','pid','created']):raise ValueError('incomplete supervisor')
+        if record.get('worker') is None:
+            if record['phase']!='launching':raise ValueError('released worker has no identity')
+            if identity_alive(supervisor):raise WorkflowError('Worker launch still has a live owner',2,'lock_conflict')
+            return  # The guard cannot execute science without a released identity.
+        if not isinstance(record['worker'],dict) or record.get('process_group')!=record['worker']['pid']:raise ValueError('invalid worker group')
+        if identity_alive(record['worker']) or owned_group_alive(record):raise WorkflowError('Previous owned worker is still alive; retry blocked',2,'lock_conflict')
+    except WorkflowError as e:
+        if e.error_code=='lock_conflict':raise
+        raise WorkflowError('Cannot verify worker ownership: '+str(e),2,'lock_conflict') from e
+    except (KeyError,TypeError,ValueError) as e:raise WorkflowError('Invalid worker ownership record: '+str(e),2,'lock_conflict') from e
+
+
+def owned_worker_main(path,token,command):
+    """Wait for durable ownership publication before replacing this guarded PID."""
+    deadline=time.monotonic()+10
+    while time.monotonic()<deadline:
+        record=read_json(path)
+        if record.get('token')!=token or record.get('command_sha256')!=hash_object(command):raise WorkflowError('Worker launch identity mismatch')
+        if not identity_alive(record['supervisor']):return 125
+        if record['phase']=='released':
+            own=process_identity()
+            if record['worker']!=own or record['process_group']!=os.getpgrp():raise WorkflowError('Released worker ownership mismatch')
+            os.execvpe(command[0],command,os.environ)
+        time.sleep(.01)
+    return 125
+
+
+if __name__=='__main__':
+    if len(sys.argv)<5 or sys.argv[1]!='--owned-worker':raise SystemExit(2)
+    raise SystemExit(owned_worker_main(sys.argv[2],sys.argv[3],sys.argv[4:]))
