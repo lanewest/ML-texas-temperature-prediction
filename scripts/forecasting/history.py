@@ -77,5 +77,15 @@ def build_history(parent_manifest,reference_run,cfg,output):
         rel='audit/'+name
         if rel not in inputs['manifest']['artifacts']:raise WorkflowError('Missing context audit: '+rel)
         shutil.copyfile(inputs['paths']['audit/observations.parquet'].parent/name,out/name)
+    # Daily clocks and availability documentation remain descriptive sidecars;
+    # they never enter predictors or fitted statistics.
+    clock_writer=Writer(out/'timing_observations.parquet')
+    try:
+        for batch in pq.ParquetFile(observations).iter_batches(batch_size=100000,columns=['STATION','DATE','TMIN_time_token','TMAX_time_token']):clock_writer.write(batch.to_pandas())
+    finally:clock_writer.close()
+    assessment_rel='audit/reporting_availability.json'
+    if assessment_rel in inputs['manifest']['artifacts']:
+        shutil.copyfile(Path(parent_manifest).resolve().parent/assessment_rel,out/'reporting_availability.json')
+    else:atomic_json(out/'reporting_availability.json',{'schema_version':1,'status':'unestablished','basis':'Source audit does not establish reporting-window or publication availability.','station_years':[]})
     atomic_json(out/'parent_provenance.json',{'preparation_identity':inputs['manifest']['identity'],'source_sha256':inputs['manifest']['source_sha256'],'reference_identity':inputs['reference']['identity'],'parent_artifacts':inputs['manifest']['artifacts']})
     return rows
