@@ -250,16 +250,18 @@ saved-error checks. The [confirmation report](reports/e1c783b12dba5c3f1445eadc7b
 No 2021–2025 scores or refit through 2020 were produced. The history experiment ID
 is `e1c783b12dba5c3f1445eadc7ba8db99d5ea63cf99baa792229f9b7b9b38396a`.
 
-Prepare a compatible history checkpoint, then run the nine-cell pilot:
+For a fresh experiment with the current runtime, prepare into a new checkpoint
+and run the nine-cell pilot. The accepted run retains its original producer
+identity; its saved results can be reviewed with the rendering command below:
 
 ```bash
 python scripts/prepare_history.py \
   --preparation-manifest data/processed/001-prepared-convergence/preparation_manifest.json \
   --reference-run data/experiments/9184703013e994e6b1aaad1f6b8ebf0e2e5cc33a6fa89c313257fc6a32b5b87b \
-  --config configs/history_experiments.json --output data/processed/002-history-final
+  --config configs/history_experiments.json --output data/processed/history-current
 
 python scripts/run_history_experiments.py \
-  --history-manifest data/processed/002-history-final/history_manifest.json \
+  --history-manifest data/processed/history-current/history_manifest.json \
   --reference-run data/experiments/9184703013e994e6b1aaad1f6b8ebf0e2e5cc33a6fa89c313257fc6a32b5b87b \
   --config configs/history_experiments.json --output data/experiments \
   --reports-output reports --stage pilot
@@ -290,6 +292,23 @@ Saved-report rendering retains original fit provenance and writes reporter
 provenance separately. A changed runtime may use `--stage summarize --resume`
 with a fresh `--reports-output` path; fitting and confirmation require a matching
 scientific runtime and history checkpoint.
+
+Review the accepted experiment with the current reporter, without training or
+adding confirmation exposures:
+
+```bash
+python scripts/run_history_experiments.py \
+  --history-manifest data/processed/002-history-final/history_manifest.json \
+  --reference-run data/experiments/9184703013e994e6b1aaad1f6b8ebf0e2e5cc33a6fa89c313257fc6a32b5b87b \
+  --config configs/history_experiments.json --output data/experiments \
+  --reports-output reports/convergence --stage summarize --resume
+```
+
+Choose a fresh report directory for another rendering. Recovery checks surviving
+owned workers before retrying, and disk preflight measures the output filesystem.
+Confirmation completion requires passed independent metric checks and a consistent
+completed exposure journal. Station summaries explicitly label source stations
+with no eligible predictions as absent, with zero counts and undefined errors.
 
 Local reports include ablation, station/season context, timing feasibility,
 confirmation, the selected configuration and independently recomputed acceptance
