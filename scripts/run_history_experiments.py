@@ -12,7 +12,7 @@ def run_locked(a,cfg,m,paths,payload,eid,root,reporter):
     if (root/'experiment.json').exists():
         if read_json(root/'experiment.json')['identity']!=eid:raise WorkflowError('Experiment identity mismatch',2)
     else:atomic_json(root/'experiment.json',{'identity':eid,**payload,'config':cfg})
-    atomic_json(root/'input_paths.json',{'history_manifest':str(a.history_manifest.resolve()),'reference_run':str(a.reference_run.resolve())})
+    if a.stage!='summarize':atomic_json(root/'input_paths.json',{'history_manifest':str(a.history_manifest.resolve()),'reference_run':str(a.reference_run.resolve())})
     reference=Path(a.reference_run).resolve();validate_manifest(reference/'completion.json');validate_manifest(reference/'population/completion.json')
     pop=root/'population'
     if (pop/'completion.json').exists():validate_manifest(pop/'completion.json',eid)
@@ -63,9 +63,11 @@ def run(a):
         root.mkdir(parents=True,exist_ok=True)
         try:
             result=run_locked(a,cfg,m,paths,payload,eid,root,current)
-            atomic_json(root/'run_status.json',{'status':'completed','stage':a.stage});return result
+            if a.stage!='summarize':atomic_json(root/'run_status.json',{'status':'completed','stage':a.stage})
+            return result
         except BaseException as e:
-            atomic_json(root/'run_status.json',{'status':'interrupted' if isinstance(e,KeyboardInterrupt) or getattr(e,'code',0) in [130,143] else 'resource_blocked' if getattr(e,'code',0)==4 else 'failed','stage':a.stage,'error':str(e)});raise
+            if a.stage!='summarize':atomic_json(root/'run_status.json',{'status':'interrupted' if isinstance(e,KeyboardInterrupt) or getattr(e,'code',0) in [130,143] else 'resource_blocked' if getattr(e,'code',0)==4 else 'failed','stage':a.stage,'error':str(e)})
+            raise
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
