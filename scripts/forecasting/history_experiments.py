@@ -7,11 +7,11 @@ from .artifacts import (ROOT,WorkflowError,supervise,atomic_json,read_json,hash_
 
 def supervised_history_worker(command,cfg,attempt,cwd=None):
     try:
-        code,stdout,resources=supervise(command,cfg['resources'],cwd=cwd)
+        code,stdout,resources=supervise(command,cfg['resources'],cwd=cwd,ownership_path=attempt/'worker_ownership.json',staging_path=attempt)
         atomic_json(attempt/'resources.json',resources)
         return code,stdout,resources
     except BaseException as e:
-        if getattr(e,'record',None) is not None:atomic_json(attempt/'resources.json',e.record)
+        if getattr(e,'record',None) is not None and getattr(e,'error_code',None)!='lock_conflict':atomic_json(attempt/'resources.json',e.record)
         raise
 
 def matrix(cfg):
@@ -171,15 +171,29 @@ def summarize(root,experiment_id,cfg,reports_root,reporter=None):
     (out/'ablation.md').write_text('\n'.join(lines)+'\n')
     return {**{k:result[k] for k in ['status','experiment_id','completed_cells','declared_cells']},'run_directory':str(root),'report_directory':str(out)}
 
-def contextual_metrics(frame):
+def contextual_metrics(frame,station_universe=None):
     import numpy as np
     from .experiments import aggregate_metrics,error_sums
     from .experiments import prediction_metrics
     if frame.duplicated(['STATION','target_date']).any():raise WorkflowError('Context contains duplicate scored keys')
     frame=frame.sort_values(['STATION','target_date']).reset_index(drop=True)
     metrics,stations,seasons=prediction_metrics(frame.assign(TMAX=frame.prediction),frame.prediction,frame[['STATION','target_date']])
+    observed=list(stations)
+    if station_universe is not None:
+        universe={str(x) for x in station_universe};present={r['STATION'] for r in stations}
+        if not present<=universe:raise WorkflowError('Scored station is absent from declared coverage universe')
+        stations=[{**r,'status':'observed'} for r in stations]
+        stations.extend({'STATION':sid,'status':'absent','n':0,'sum_abs_error':0.,'sum_squared_error':0.,'sum_error':0.,'mae_c':None,'rmse_c':None,'bias_c':None} for sid in sorted(universe-present))
+        stations.sort(key=lambda r:r['STATION'])
     if sum(r['n'] for r in stations)!=len(frame) or sum(r['n'] for r in seasons)!=len(frame):raise WorkflowError('Context counts fail reconciliation')
-    return {'pooled':{k:v for k,v in metrics.items() if k not in ['mae_skill','skill_undefined_reason']},'stations':stations,'seasons':[{**r,'status':'observed' if r['n'] else 'absent'} for r in seasons],'mean_station_mae_c':float(np.mean([r['mae_c'] for r in stations]))}
+    return {'pooled':{k:v for k,v in metrics.items() if k not in ['mae_skill','skill_undefined_reason']},'stations':stations,'seasons':[{**r,'status':'observed' if r['n'] else 'absent'} for r in seasons],'mean_station_mae_c':float(np.mean([r['mae_c'] for r in observed]))}
+
+def confirmation_contexts(cells,population,paths):
+    import pandas as pd
+    coverage=pd.read_parquet(Path(paths['feature_audit']).parent/'station_year_coverage.parquet');fold=population['fold']
+    universe=set(coverage.loc[coverage.year.between(int(fold['evaluation_start'][:4]),int(fold['evaluation_end'][:4])),'STATION'])
+    return {c['metrics']['candidate_id']:contextual_metrics(pd.read_parquet(Path(c['attempt'])/'predictions.parquet'),station_universe=universe) for c in cells}
+
 
 def timing_subset(clocks,fold_counts,availability_established=False):
     import re
@@ -189,24 +203,111 @@ def timing_subset(clocks,fold_counts,availability_established=False):
     feasible=bool(availability_established and stations>=30 and fold_counts and all(f['subset_stations']>=30 and f['primary_rows']>0 and f['subset_rows']/f['primary_rows']>=.8 for f in fold_counts))
     return {'feasible':feasible,'availability_established':bool(availability_established),'agreeing_clock_stations':stations,'clock_rows':len(clocks),'agreeing_clock_rows':int(good.sum()),'unknown_or_conflicting_rows':int((~good).sum()),'fold_counts':fold_counts,'additional_fits':0,'time_predictor_used':False,'limitation':'Daily observation clocks do not establish reporting-window or publication availability; missing clocks remain unknown.'}
 
+def timing_context(cells,cfg,paths,root):
+    """Use only hash-bound clock metadata and documented availability evidence."""
+    import re
+    import pandas as pd
+    from .history_splits import history_paths
+    manifest_path=Path(read_json(Path(root)/'input_paths.json')['history_manifest']).resolve()
+    manifest,bound=history_paths(manifest_path)
+    if bound['feature_audit'].resolve()!=Path(paths['feature_audit']).resolve():raise WorkflowError('Context audit is not bound to the experiment history')
+    directory=bound['feature_audit'].parent
+    def sidecar(name):
+        path=directory/name;rel=str(path.relative_to(manifest_path.parent))
+        return path if rel in manifest['artifacts'] else None
+    audit=read_json(bound['feature_audit']);timing=audit['timing']
+    assessment_path=sidecar('reporting_availability.json')
+    assessment=read_json(assessment_path) if assessment_path else {'schema_version':1,'status':'unestablished','basis':'No manifest-bound reporting-window/publication assessment.','station_years':[]}
+    if assessment.get('schema_version')!=1 or assessment.get('status') not in ['established','unestablished'] or not isinstance(assessment.get('station_years'),list):raise WorkflowError('Invalid reporting availability assessment')
+    established=assessment['status']=='established'
+    proof=assessment['station_years']
+    if established and (not isinstance(assessment.get('basis'),str) or not assessment['basis'].strip() or not proof):raise WorkflowError('Established availability requires documented evidence and station-years')
+    for row in proof:
+        if not isinstance(row.get('STATION'),str) or type(row.get('year')) is not int or any(not isinstance(row.get(k),str) or not row[k].strip() for k in ['reporting_window','availability']):raise WorkflowError('Incomplete station-year reporting/availability evidence')
+    proof_keys=pd.DataFrame(proof,columns=['STATION','year']).drop_duplicates()
+    if len(proof_keys)!=len(proof):raise WorkflowError('Ambiguous duplicate availability station-years')
+    clocks_path=sidecar('timing_observations.parquet')
+    clocks=pd.DataFrame(columns=['STATION','DATE','TMIN_time_token','TMAX_time_token'])
+    if clocks_path:
+        clocks=pd.read_parquet(clocks_path,columns=list(clocks.columns))
+        if clocks.duplicated(['STATION','DATE']).any():raise WorkflowError('Duplicate daily timing metadata')
+    def valid(token):return isinstance(token,str) and bool(re.fullmatch(r'(?:[01][0-9]|2[0-3])[0-5][0-9]|2400',token))
+    qualified=clocks.iloc[:0][['STATION','DATE']].assign(clock=pd.Series(dtype='str'))
+    if established and len(clocks):
+        clocks['year']=pd.to_datetime(clocks.DATE).dt.year
+        agreed=clocks.TMIN_time_token.map(valid)&clocks.TMAX_time_token.map(valid)&(clocks.TMIN_time_token==clocks.TMAX_time_token)
+        qualified=clocks.loc[agreed].merge(proof_keys,on=['STATION','year'],how='inner',validate='many_to_one')[['STATION','DATE','TMIN_time_token']].rename(columns={'TMIN_time_token':'clock'})
+    counts=[];restricted={}
+    for cell in cells:
+        m=cell['metrics']
+        if m['candidate_id']!='persistence':continue
+        frame=pd.read_parquet(Path(cell['attempt'])/'predictions.parquet',columns=['STATION','DATE','target_date'])
+        if len(qualified):
+            subset=frame.merge(qualified,on=['STATION','DATE'],how='inner',validate='one_to_one')
+            target=qualified.rename(columns={'DATE':'target_date','clock':'target_clock'})
+            subset=subset.merge(target,on=['STATION','target_date'],how='inner',validate='one_to_one')
+            subset=subset.loc[subset.clock==subset.target_clock]
+        else:subset=frame.iloc[:0]
+        keys=subset[['STATION','target_date']].sort_values(['STATION','target_date']).reset_index(drop=True)
+        restricted[m['fold_id']]=keys
+        counts.append({'fold_id':m['fold_id'],'primary_rows':len(frame),'subset_rows':len(keys),'subset_stations':int(keys.STATION.nunique()),'fraction':len(keys)/len(frame) if len(frame) else 0.})
+    result=timing_subset(clocks,counts,availability_established=established and clocks_path is not None)
+    all_folds={r['fold_id'] for r in counts}=={f['id'] for f in cfg['tuning_folds']}
+    result['feasible']=result['feasible'] and all_folds
+    required={(rep+'_1950',f['id']) for rep in ['compact','expanded'] for f in cfg['tuning_folds']}
+    available={(c['metrics']['candidate_id'],c['metrics']['fold_id']) for c in cells}
+    result['sensitivity_metrics']=saved_timing_sensitivity(cells,restricted,result) if result['feasible'] and required<=available else []
+    result['sensitivity_status']='completed' if result['sensitivity_metrics'] else 'pending_primary_predictions' if result['feasible'] else 'not_feasible'
+    years_path=sidecar('observation_time_station_year.parquet');temporal=[]
+    if years_path:
+        years=pd.read_parquet(years_path)
+        for (year,element),part in years.groupby(['year','element'],sort=True):
+            temporal.append({'year':int(year),'element':element,'stations':int(part.STATION.nunique()),**{k:int(part[k].sum()) for k in ['rows','known_clock','end_of_day_2400','missing','malformed','usable_measurements']}})
+    token_coverage=[]
+    if len(clocks):
+        for year,part in clocks.groupby(pd.to_datetime(clocks.DATE).dt.year,sort=True):
+            for element in ['TMIN','TMAX']:
+                tokens=part[element+'_time_token'].fillna('').value_counts().sort_index()
+                token_coverage.append({'year':int(year),'element':element,'tokens':[{'token':str(token),'rows':int(n)} for token,n in tokens.items()]})
+    known=timing['clock_categories']['known_clock']+timing['clock_categories']['end_of_day_2400']
+    reason='Coverage and established station-year availability satisfy the predeclared criteria.' if result['feasible'] else 'No interpretable clocks in the accepted source.' if known==0 else 'Reporting-window/publication availability is not established.' if not established else 'Daily metadata or complete primary coverage does not meet every fold threshold.'
+    result.update(schema_version=1,known_clock_measurements=timing['clock_categories']['known_clock'],end_of_day_2400_measurements=timing['clock_categories']['end_of_day_2400'],unknown_measurements=timing['clock_categories']['missing'],malformed_measurements=timing['clock_categories']['malformed'],station_day_agreement=timing['agreement'],thresholds=cfg['timing_subset'],availability_assessment=assessment,daily_metadata_available=clocks_path is not None,temporal_coverage=temporal,clock_token_coverage=token_coverage,reason=reason)
+    return result
+
+
 def context_reports(root,experiment_id,cfg,paths,reports_root):
     import pandas as pd
     from .history_splits import history_paths
     cells,_=collect_cells(root,experiment_id,cfg);groups={}
     for c in cells:groups.setdefault(c['metrics']['candidate_id'],[]).append(c)
-    context={cid:contextual_metrics(pd.concat([pd.read_parquet(Path(c['attempt'])/'predictions.parquet') for c in group],ignore_index=True)) for cid,group in groups.items()}
     # Audit sidecars were copied into the immutable history attempt and bound by its manifest.
     directory=paths['feature_audit'].parent;coverage=pd.read_parquet(directory/'station_year_coverage.parquet')
+    context={}
+    for cid,group in groups.items():
+        folds=[f for f in cfg['tuning_folds'] if f['id'] in {c['metrics']['fold_id'] for c in group}]
+        universe=set()
+        for fold in folds:universe.update(coverage.loc[coverage.year.between(int(fold['evaluation_start'][:4]),int(fold['evaluation_end'][:4])),'STATION'])
+        frame=pd.concat([pd.read_parquet(Path(c['attempt'])/'predictions.parquet') for c in group],ignore_index=True)
+        context[cid]=contextual_metrics(frame,station_universe=universe)
+        context[cid]['station_universe']={'basis':'manifest-bound source station-year coverage in declared evaluation years','stations':len(universe),'periods':[{'start':f['evaluation_start'],'end':f['evaluation_end']} for f in folds]}
     eras=[]
     for start,end in [(1950,1979),(1980,1999),(2000,2004),(2005,2009),(2010,2015),(2016,2020),(2021,2025)]:
         part=coverage[coverage.year.between(start,end)];eras.append({'start':start,'end':end,'stations':int(part.STATION.nunique()),**{col:int(part[col].sum()) for col in ['station_days','valid_tmin','valid_tmax','missing_latitude','missing_longitude','missing_elevation']}})
     audit=read_json(paths['feature_audit']);timing=audit['timing'];out=Path(reports_root)/experiment_id
-    primary={c['metrics']['fold_id']:c['metrics']['n'] for c in cells if c['metrics']['candidate_id']=='persistence'}
-    # The accepted snapshot has no clocks and no publication timestamps. No inferred
-    # clock, time feature, extra fit, or outcome-based subset is permissible.
-    feasibility={'schema_version':1,'feasible':False,'known_clock_measurements':timing['clock_categories']['known_clock'],'end_of_day_2400_measurements':timing['clock_categories']['end_of_day_2400'],'unknown_measurements':timing['clock_categories']['missing'],'malformed_measurements':timing['clock_categories']['malformed'],'station_day_agreement':timing['agreement'],'availability_established':False,'fold_counts':[{'fold_id':f,'primary_rows':n,'subset_rows':0,'subset_stations':0,'fraction':0.} for f,n in primary.items()],'thresholds':cfg['timing_subset'],'additional_fits':0,'time_predictor_used':False,'reason':'No established reporting-window/publication meaning; current source clocks are all unknown. A clock alone would not establish availability.','sensitivity_metrics':[]}
+    feasibility=timing_context(cells,cfg,paths,root)
     atomic_json(out/'context.json',{'schema_version':1,'candidates':context,'station_year_coverage':eras,'interpretation':'Changing station and location coverage can confound the training-history comparison; scores describe the shared evaluation populations, not fixed station composition. Source coverage is descriptive and does not select features or settings.','availability_assumption':timing})
     atomic_json(out/'timing_feasibility.json',feasibility)
+    confirmation_marker=Path(root)/'confirmation_completion.json'
+    if confirmation_marker.exists():
+        validate_manifest(confirmation_marker,experiment_id)
+        freeze=validate_freeze(root,experiment_id)
+        population=read_json(Path(root)/'population'/('confirmation_'+freeze['training_start'][:4]+'.json'))
+        confirmed=[]
+        for cid,rep in [('persistence','persistence'),(freeze['selected_candidate_id'],freeze['representation'])]:
+            cell,_=accepted_cell(root,experiment_id,{'candidate_id':cid,'representation':rep,'fold':population['fold']})
+            if cell is None:raise WorkflowError('Saved confirmation context lacks accepted predictions')
+            confirmed.append(cell)
+        atomic_json(out/'confirmation_context.json',{'schema_version':1,'experiment_id':experiment_id,'confirmation_completion_sha256':file_hash(confirmation_marker),'reporting_provenance':'reporting_provenance.json','candidates':confirmation_contexts(confirmed,population,paths),'new_fits':0,'new_exposures':0})
     return context,feasibility
 
 def utc_now():
@@ -310,31 +411,66 @@ def validate_freeze(root,experiment_id):
         if file_hash(path)!=digest:raise WorkflowError('Frozen tuning evidence changed')
     return freeze
 
+def require_passed_verification(result):
+    if not isinstance(result,dict) or result.get('status')!='passed':raise WorkflowError('Independent confirmation verification did not pass')
+    return result
+
+
+def validate_confirmation_exposure(root,freeze,population,eid,allow_running=False):
+    events=read_exposures(root);part=[e for e in events if e['exposure_id']==eid]
+    digest=hash_object(freeze);population_hash=hash_object({k:population[k] for k in ['key_sha256','scored_rows']})
+    if not part or population.get('freeze_hash')!=digest or population.get('exposure_id')!=eid:raise WorkflowError('Confirmation exposure/population identity mismatch')
+    bound=False;running=False;phase=None
+    for e in part:
+        if e['freeze_hash']!=digest or e['source_sha256']!=freeze['source_sha256'] or e['history_identity']!=freeze['history_identity'] or e['boundaries']!=freeze['confirmation']:raise WorkflowError('Confirmation journal differs from frozen experiment')
+        state=e['state']
+        if state=='reserved':
+            if phase=='completed':raise WorkflowError('Completed exposure cannot be reserved again')
+            if e['population_status']!='pending' or e['population_hash'] is not None:raise WorkflowError('Reservation has premature population binding')
+            bound=running=False
+        elif state=='population_bound':
+            if phase!='reserved':raise WorkflowError('Population binding requires a pending reservation')
+            if e['population_status']!='verified' or e['population_hash']!=population_hash:raise WorkflowError('Confirmation population binding mismatch')
+            bound=True
+        elif state=='running':
+            if phase!='population_bound':raise WorkflowError('Running exposure requires an ordered population binding')
+            if not bound or e['population_hash']!=population_hash:raise WorkflowError('Running exposure lacks matching population binding')
+            running=True
+        elif state=='completed':
+            if phase!='running':raise WorkflowError('Completion requires an ordered running state')
+            if not running or e['population_hash']!=population_hash:raise WorkflowError('Completed exposure lacks verified scoring history')
+        elif state not in ['failed','interrupted','possibly_exposed']:raise WorkflowError('Invalid confirmation exposure state')
+        elif phase not in ['reserved','population_bound','running']:raise WorkflowError('Invalid exposure failure transition')
+        phase=state
+    if part[-1]['state'] not in (['running','completed'] if allow_running else ['completed']):raise WorkflowError('Confirmation exposure is not successfully completed')
+    return events
+
+
 def freeze_or_confirm(stage,root,experiment_id,cfg,paths,reports_root):
     if stage=='freeze':
         f=freeze_selection(root,experiment_id,cfg,paths,reports_root)
         return {'status':'completed','stage':'freeze','experiment_id':experiment_id,'selected_candidate_id':f['selected_candidate_id'],'run_directory':str(root)}
     from .history_splits import materialize_confirmation_population
-    from .experiments import aggregate_metrics
     import pandas as pd
-    freeze=validate_freeze(root,experiment_id);digest=hash_object(freeze);report=Path(reports_root)/experiment_id
-    completed=Path(root)/'confirmation_completion.json'
-    if completed.exists() and (Path(root)/'selected_completion.json').exists():
-        validate_manifest(completed,experiment_id)
-        validate_manifest(Path(root)/'selected_completion.json',experiment_id)
-        verify_saved_evidence(root,experiment_id,cfg,reports_root)
+    root=Path(root);freeze=validate_freeze(root,experiment_id);digest=hash_object(freeze);report=Path(reports_root)/experiment_id
+    completed=root/'confirmation_completion.json';selected_marker=root/'selected_completion.json'
+    if completed.exists() and selected_marker.exists():
+        validate_manifest(completed,experiment_id);validate_manifest(selected_marker,experiment_id)
+        require_passed_verification(verify_saved_evidence(root,experiment_id,cfg,reports_root))
+        selected=read_json(root/'selected_configuration.json')
+        if selected['complete_exposure_log']!=read_exposures(root):raise WorkflowError('Selected handoff exposure snapshot differs from verified journal')
         return {'status':'completed','stage':'confirm','experiment_id':experiment_id,'run_directory':str(root),'reused':True}
     previous=[e for e in read_exposures(root) if e['freeze_hash']==digest]
     already_scored=bool(previous and previous[-1]['state']=='completed')
+    if completed.exists() and not already_scored:raise WorkflowError('Published confirmation has no completed exposure; preserve for reconciliation')
     eid=previous[-1]['exposure_id'] if already_scored else reserve_exposure(root,freeze)
     try:
-        name='confirmation_'+freeze['training_start'][:4];marker=Path(root)/'confirmation_population_completion.json'
+        name='confirmation_'+freeze['training_start'][:4];marker=root/'confirmation_population_completion.json'
         if marker.exists():
-            validate_manifest(marker,digest);pop=read_json(Path(root)/'population'/(name+'.json'))
+            validate_manifest(marker,digest);pop=read_json(root/'population'/(name+'.json'))
             if pop['exposure_id']!=eid or pop['freeze_hash']!=digest:raise WorkflowError('Confirmation population exposure mismatch')
         else:
-            # Resolve the original manifest from the request saved before any fits.
-            manifest=read_json(Path(root)/'input_paths.json')['history_manifest']
+            manifest=read_json(root/'input_paths.json')['history_manifest']
             pop=materialize_confirmation_population(manifest,cfg,freeze,root,eid)
             publish_manifest(root,'confirmation_population_completion.json',digest,['population/'+name+'.json','population/'+name+'.parquet'])
         if not already_scored:bind_exposure(root,eid,pop);append_exposure(root,eid,'running')
@@ -343,29 +479,66 @@ def freeze_or_confirm(stage,root,experiment_id,cfg,paths,reports_root):
             cell={'candidate_id':cid,'representation':rep,'fold':pop['fold']}
             if already_scored:
                 accepted,_=accepted_cell(root,experiment_id,cell)
-                if not accepted:raise WorkflowError('Completed exposure lacks accepted cells; preserve for explicit reconciliation')
+                if not accepted:raise WorkflowError('Completed exposure lacks accepted cells; preserve for reconciliation')
                 cells.append(accepted)
             else:cells.append(execute_cell(root,experiment_id,cfg,paths['history_table'],cell,{'run_directory':str(root),'exposure_id':eid,'freeze_hash':digest}))
+        # No confirmed report, selected handoff or completion marker exists until
+        # independent scientific checks pass. A publication crash can reuse cells.
+        verification=require_passed_verification(verify_saved_evidence(root,experiment_id,cfg,reports_root,confirmation_cells=cells,allow_running_exposure=not already_scored,write=False))
         if not already_scored:append_exposure(root,eid,'completed')
-        metrics=[c['metrics'] for c in cells]
-        result={'schema_version':1,'experiment_id':experiment_id,'selected_candidate_id':freeze['selected_candidate_id'],'freeze_hash':digest,'exposure_id':eid,'population':pop,'cells':cells,'model':metrics[1],'persistence':metrics[0],'contexts':{c['metrics']['candidate_id']:contextual_metrics(pd.read_parquet(Path(c['attempt'])/'predictions.parquet')) for c in cells},'exposures':read_exposures(root),'final_test_scored':False,'availability_limitation':'Retrospective after-issue-summary availability assumed; publication times unverified.','interpretation':'Confirmation is a single held-out comparison; a negative improvement does not authorize new tuning.'}
+        events=validate_confirmation_exposure(root,freeze,pop,eid)
+        stable_cells=[{k:c[k] for k in ['metrics','resources','attempt']} for c in cells]
+        result_path=root/'confirmation_result.json'
+        if completed.exists():
+            validate_manifest(completed,experiment_id)
+            result=read_json(result_path) if result_path.exists() else read_json(root/'selected_configuration.json')['confirmation']
+            if result['model']!=cells[1]['metrics'] or result['persistence']!=cells[0]['metrics'] or result['exposures']!=events:raise WorkflowError('Published confirmation differs from verified cells/journal')
+        else:
+            metrics=[c['metrics'] for c in cells]
+            result={'schema_version':1,'experiment_id':experiment_id,'selected_candidate_id':freeze['selected_candidate_id'],'freeze_hash':digest,'exposure_id':eid,'population':pop,'cells':stable_cells,'model':metrics[1],'persistence':metrics[0],'contexts':confirmation_contexts(cells,pop,paths),'exposures':events,'final_test_scored':False,'availability_limitation':'Retrospective after-issue-summary availability assumed; publication times unverified.','interpretation':'Confirmation is a single held-out comparison; a negative improvement does not authorize new tuning.'}
+            atomic_json(result_path,result)
         report.mkdir(parents=True,exist_ok=True);atomic_json(report/'confirmation.json',result)
-        publish_manifest(root,'confirmation_completion.json',experiment_id,['frozen_selection.json','confirmation_population_completion.json',*[str((Path(c['attempt'])/'completion.json').relative_to(root)) for c in cells]],{'exposure_id':eid})
-        selected={'schema_version':1,'experiment_id':experiment_id,'frozen_selection':freeze,'confirmation':result,'complete_exposure_log':read_exposures(root),'final_test_scored':False,'refit_through_2020':False,'feature003_handoff':'Use these immutable rules for final evaluation; feature002 does not refit through2020 or score2021–2025.'}
+        selected={'schema_version':1,'experiment_id':experiment_id,'frozen_selection':freeze,'confirmation':result,'complete_exposure_log':events,'final_test_scored':False,'refit_through_2020':False,'feature003_handoff':'Use these immutable rules for final evaluation; feature002 does not refit through2020 or score2021–2025.'}
         atomic_json(root/'selected_configuration.json',selected);atomic_json(report/'selected_configuration.json',selected)
+        verification.update(exposure_order='passed',exposure_state='completed');atomic_json(report/'acceptance.json',verification)
+        if not completed.exists():publish_manifest(root,'confirmation_completion.json',experiment_id,['frozen_selection.json','confirmation_population_completion.json','confirmation_result.json',*[str((Path(c['attempt'])/'completion.json').relative_to(root)) for c in cells]],{'exposure_id':eid})
         publish_manifest(root,'selected_completion.json',experiment_id,['selected_configuration.json','confirmation_completion.json'])
-        verify_saved_evidence(root,experiment_id,cfg,reports_root)
         return {'status':'completed','stage':'confirm','experiment_id':experiment_id,'run_directory':str(root),'report_directory':str(report),'reused':False}
     except BaseException as e:
-        if not already_scored:append_exposure(root,eid,'interrupted' if isinstance(e,KeyboardInterrupt) or getattr(e,'code',0) in [130,143] else 'failed')
+        # A completed scientific exposure remains completed if only publication
+        # failed. Its repair must not reserve an exposure or execute workers again.
+        if exposure_event(root,eid)['state']!='completed':append_exposure(root,eid,'interrupted' if isinstance(e,KeyboardInterrupt) or getattr(e,'code',0) in [130,143] else 'failed')
         raise
 
-def verify_saved_evidence(root,experiment_id,cfg,reports_root):
+
+def compare_saved_metrics(actual,expected,label):
+    import numpy as np
+    keys=['n','sum_abs_error','sum_squared_error','sum_error','mae_c','rmse_c','bias_c']
+    if 'mae_skill' in expected:keys.append('mae_skill')
+    for key in keys:
+        if key not in actual:
+            # Version1 absent seasons had no stored sums. Their mathematical sums
+            # are zero; nonempty groups must always carry all error sums.
+            if expected['n']==0 and key.startswith('sum_'):value=0.
+            else:raise WorkflowError(f'Missing {label} metric: {key}')
+        else:value=actual[key]
+        wanted=expected[key]
+        if wanted is None:
+            valid=value is None
+        elif key=='n':valid=type(value) is int and value==wanted
+        else:
+            try:valid=bool(np.isfinite(value) and np.isclose(value,wanted,rtol=1e-12,atol=1e-9))
+            except TypeError:valid=False
+        if not valid:raise WorkflowError(f'{label} metric mismatch: {key}')
+    if 'mae_skill' in expected and actual.get('skill_undefined_reason')!=expected.get('skill_undefined_reason'):raise WorkflowError(f'{label} undefined skill reason mismatch')
+
+
+def verify_saved_evidence(root,experiment_id,cfg,reports_root,confirmation_cells=None,allow_running_exposure=False,write=True):
     """Independently recompute acceptance from immutable saved prediction tables."""
     import numpy as np,pandas as pd
     from .experiments import error_sums,aggregate_metrics
-    cells,states=collect_cells(root,experiment_id,cfg);confirmation=[]
-    if (Path(root)/'confirmation_completion.json').exists():
+    cells,states=collect_cells(root,experiment_id,cfg);confirmation=list(confirmation_cells or [])
+    if confirmation_cells is None and (Path(root)/'confirmation_completion.json').exists():
         validate_manifest(Path(root)/'confirmation_completion.json',experiment_id)
         freeze=validate_freeze(root,experiment_id)
         fold={k:cfg['confirmation'][k] for k in ['train_target_end','first_issue_day','evaluation_start','evaluation_end']};fold.update(id='confirmation',train_start=freeze['training_start'])
@@ -382,16 +555,21 @@ def verify_saved_evidence(root,experiment_id,cfg,reports_root):
         if not actual.equals(keys) or len(frame)!=population['scored_rows'] or frame.target_date.max()>pd.Timestamp('2020-12-31' if m['fold_id']=='confirmation' else '2015-12-31'):raise WorkflowError('Saved evaluation keys/dates differ')
         if not (frame.DATE+pd.Timedelta(days=1)).equals(frame.target_date) or m['actual_training_max']>=fold['first_issue_day'] or m['training_key_sha256']!=population['training_key_sha256']:raise WorkflowError('Saved training/calendar identity differs')
         sums=error_sums(frame.target_tmax,frame.prediction)
-        for key in ['n','sum_abs_error','sum_squared_error','sum_error']:
-            if not np.isclose(sums[key],m[key],rtol=1e-12,atol=1e-9):raise WorkflowError('Saved error sum mismatch: '+key)
+        baseline=aggregate_metrics([error_sums(frame.target_tmax,frame.TMAX)])
+        compare_saved_metrics(m,aggregate_metrics([sums],baseline['mae_c']),'fold')
         if not np.array_equal((frame.prediction-frame.target_tmax).to_numpy(),frame.signed_error.to_numpy()):raise WorkflowError('Saved signed error mismatch')
         context=contextual_metrics(frame)
         stored_station=pd.read_parquet(p/'station_metrics.parquet').sort_values('STATION').reset_index(drop=True)
         recomputed=pd.DataFrame(context['stations']).sort_values('STATION').reset_index(drop=True)
         pd.testing.assert_frame_equal(stored_station,recomputed,check_exact=True)
+        if not np.isclose(m['mean_station_mae_c'],context['mean_station_mae_c'],rtol=1e-12,atol=1e-9):raise WorkflowError('Mean station MAE mismatch')
         stored_seasons=read_json(p/'season_metrics.json')
-        for a,b in zip(stored_seasons,context['seasons']):
-            if a['season']!=b['season'] or a['n']!=b['n'] or a['mae_c']!=b['mae_c']:raise WorkflowError('Saved season reconciliation failed')
+        if not isinstance(stored_seasons,list) or len(stored_seasons)!=4 or {r.get('season') for r in stored_seasons}!={'DJF','MAM','JJA','SON'}:raise WorkflowError('Saved seasons must contain exactly four unique seasons')
+        expected_seasons={r['season']:r for r in context['seasons']}
+        for season in stored_seasons:
+            expected=expected_seasons[season['season']]
+            if expected['n']==0:expected={**expected,'sum_abs_error':0.,'sum_squared_error':0.,'sum_error':0.}
+            compare_saved_metrics(season,expected,'season '+season['season'])
         fit=read_json(p/'fit_metadata.json');resource=cell['resources']
         if fit['training_rows']!=population['training_rows'] or fit['training_key_sha256']!=population['training_key_sha256'] or fit['training_only'] is not True:raise WorkflowError('Fit metadata not training-bound')
         if resource['termination_reason'] is not None or resource['sampled_peak_rss_bytes'] is None or resource['sampled_peak_rss_bytes']>cfg['resources']['max_tree_rss_bytes'] or resource['elapsed_seconds']>cfg['resources']['max_cell_seconds']:raise WorkflowError('Accepted cell fails declared resources')
@@ -408,6 +586,10 @@ def verify_saved_evidence(root,experiment_id,cfg,reports_root):
             for k in ['n','mae_c','rmse_c','bias_c']:
                 if not np.isclose(recomputed[k],row['metrics'][k],rtol=1e-12,atol=1e-10):raise WorkflowError('Pooled metric mismatch')
     events=read_exposures(root)
+    if confirmation:
+        freeze=validate_freeze(root,experiment_id)
+        pop=read_json(Path(root)/'population'/('confirmation_'+freeze['training_start'][:4]+'.json'))
+        events=validate_confirmation_exposure(root,freeze,pop,pop['exposure_id'],allow_running_exposure)
     for eid in dict.fromkeys(e['exposure_id'] for e in events):
         part=[e for e in events if e['exposure_id']==eid];bound=False
         for e in part:
@@ -418,7 +600,7 @@ def verify_saved_evidence(root,experiment_id,cfg,reports_root):
                 if not e['population_hash'] or e['population_status']!='verified':raise WorkflowError('Invalid population binding')
                 bound=True
             if e['state'] in ['running','completed'] and not bound:raise WorkflowError('Exposure ordering invalid')
-    complete=len(cells)==33 and len(confirmation)==2 and bool(events) and events[-1]['state']=='completed'
+    complete=len(cells)==33 and len(confirmation)==2 and bool(events) and events[-1]['state'] in (['running','completed'] if allow_running_exposure else ['completed'])
     mapping={
         'FR-001':'Verified parent/history manifest and original001 key hashes; tests.test_history_cli',
         'FR-002':'history_features; tests.test_history.HistoryCalendarTests; feature_audit.json',
@@ -442,7 +624,7 @@ def verify_saved_evidence(root,experiment_id,cfg,reports_root):
         'SC-004':'Every saved prediction reconciles once per season/station; timing infeasibility quantified',
         'SC-005':'Frozen tuning-only selection;2 confirmed cells; final_test_scored=false'}
     result={'schema_version':1,'experiment_id':experiment_id,'status':'passed' if complete else 'partial','tuning_cells':len(cells),'confirmation_cells':len(confirmation),'cell_checks':checks,'pooled_recomputation':{cid:aggregate_metrics(rows) for cid,rows in pooled.items()},'requirement_evidence':mapping,'story_criteria':{'US1':'Exact past-only features and common primary populations','US2':'Five representations × two histories × three folds; training-only transforms','US3':'Reconciled context, timing limitations, immutable freeze and ordered confirmation exposures'},'exposure_order':'passed' if events else 'not_yet_exposed','final_test_scored':False,'refit_through_2020':False}
-    atomic_json(Path(reports_root)/experiment_id/'acceptance.json',result)
+    if write:atomic_json(Path(reports_root)/experiment_id/'acceptance.json',result)
     return result
 
 def saved_timing_sensitivity(cells,restricted_keys,feasibility):
