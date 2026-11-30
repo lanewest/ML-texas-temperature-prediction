@@ -247,7 +247,7 @@ running and completion. Both confirmation cells passed resource and independent
 saved-error checks. The [confirmation report](reports/e1c783b12dba5c3f1445eadc7ba8db99d5ea63cf99baa792229f9b7b9b38396a/confirmation.json),
 [selected configuration](reports/e1c783b12dba5c3f1445eadc7ba8db99d5ea63cf99baa792229f9b7b9b38396a/selected_configuration.json) and
 [acceptance evidence](reports/e1c783b12dba5c3f1445eadc7ba8db99d5ea63cf99baa792229f9b7b9b38396a/acceptance.json) are local generated files.
-No 2021–2025 scores or refit through 2020 were produced. The history experiment ID
+At that historical checkpoint, no 2021–2025 scores or refit through 2020 were produced. The history experiment ID
 is `e1c783b12dba5c3f1445eadc7ba8db99d5ea63cf99baa792229f9b7b9b38396a`.
 
 For a fresh experiment with the current runtime, prepare into a new checkpoint
@@ -316,6 +316,104 @@ checks. The current source has no observation clocks, so a timing subset cannot
 establish consistent reporting or publication availability. Forecasting retains
 the documented retrospective daily-summary assumption.
 
+## Final evaluation
+
+The frozen expanded-history gradient booster was refitted on 4931304 eligible
+pretest examples, with targets through 2020-12-30. The model stayed fixed for
+2021-01-01 through 2025-12-31; already observed issue-day history supplies later
+one-day forecast inputs. Selected model and persistence share 391082 station-day keys.
+The accepted scientific ID is `96c51a465f27279d542aba380f0037ae86aa0103dcd6eb6a0fa693cfdc2e90c5`.
+
+| Method | MAE (C) | RMSE (C) | Bias (C) | MAE skill |
+|---|---:|---:|---:|---:|
+| selected | 2.460096 | 3.401686 | -0.162873 | 0.074245 |
+| persistence | 2.657396 | 3.918823 | -0.001683 | 0.000000 |
+
+Overall MAE is reduced by 7.42% relative to persistence. The paired calendar
+bootstrap completed 2,000 replicates of 30-day blocks; its percentile interval for
+skill is 5.04% to 9.11%, conditional on this fitted model and observed network.
+Hot-tail skill is -24.02%; persistence has lower MAE in that training-defined subset.
+Full year, season, station, extreme, representative-series and worst-error evidence
+is retained locally. Unknown observation clocks and unverified publication timing
+limit this to retrospective daily-summary forecasting.
+
+One independent clean refit reproduced the primary prediction table byte for byte.
+Exactly two fits and two evaluations were executed: primary plus the predeclared
+replay. The real fit, scoring and bootstrap workers passed the declared limits.
+The complete regression suite passed 106 tests, followed by focused reporting checks.
+
+The visually reviewed [final PDF](reports/final-review-v3/96c51a465f27279d542aba380f0037ae86aa0103dcd6eb6a0fa693cfdc2e90c5/report.pdf),
+[claim evidence](reports/final-review-v3/96c51a465f27279d542aba380f0037ae86aa0103dcd6eb6a0fa693cfdc2e90c5/claims.json) and
+[package manifest](reports/final-package-v2/manifest.json) are local ignored outputs.
+The package includes the proposal, complete Python source, configs, pinned
+requirements, reproduction guide, figures and compact evidence. Raw data and fitted
+model binaries are external inputs. Current delivery instructions/deadline remain
+unverified, so package preparation does not declare submission readiness.
+
+### Final workflow commands
+
+Use CPython 3.13.7 on macOS ARM64 with the scientific environment recorded in the
+freeze and the single pinned requirements.txt. Poppler must be installed for PDF
+rendering. Keep the exact accepted raw/preparation/history/selection artifacts;
+use --relocation-map for moved legacy paths and verify their original hashes.
+No valid source download needs to be repeated.
+
+```bash
+export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
+export MPLCONFIGDIR=/private/tmp/feature003-mpl
+FINAL_ID=96c51a465f27279d542aba380f0037ae86aa0103dcd6eb6a0fa693cfdc2e90c5
+FINAL_ARGS=(
+  --source data/raw/daily_temperatures_combined.csv.gz
+  --history-manifest data/processed/002-history-final/history_manifest.json
+  --comparison-run data/experiments/9184703013e994e6b1aaad1f6b8ebf0e2e5cc33a6fa89c313257fc6a32b5b87b
+  --selection-run data/experiments/e1c783b12dba5c3f1445eadc7ba8db99d5ea63cf99baa792229f9b7b9b38396a
+  --selection-reports reports/convergence/e1c783b12dba5c3f1445eadc7ba8db99d5ea63cf99baa792229f9b7b9b38396a
+  --config configs/final_evaluation.json
+  --output data/experiments/final
+  --reports-output reports/final-rendered-v2
+)
+python scripts/run_final_evaluation.py "${FINAL_ARGS[@]}" --stage freeze --resume
+python scripts/run_final_evaluation.py "${FINAL_ARGS[@]}" --stage refit --resume
+python scripts/run_final_evaluation.py "${FINAL_ARGS[@]}" --stage score --resume
+python scripts/run_final_evaluation.py "${FINAL_ARGS[@]}" --stage summarize --resume
+python scripts/run_final_evaluation.py "${FINAL_ARGS[@]}" --stage replay --resume
+python scripts/run_final_evaluation.py "${FINAL_ARGS[@]}" --stage verify --resume
+```
+
+These commands reuse accepted fits/evaluations in the matching scientific runtime.
+The final-rendered destination supports saved-only regeneration after reporter
+changes; a changed reporter requires a fresh destination. The original diagnostics
+remain under reports/final. For an isolated source-to-results reproduction, use a
+fresh --output, omit --resume from its first freeze, and then follow the same stages.
+That reproduction rebuilds its own model from pretest rows, without a shipped binary.
+Scientific runtime changes require a recorded migration before any exposure;
+automatic post-exposure migration and test-informed retuning are rejected.
+
+```bash
+python scripts/build_final_report.py \
+  --run "data/experiments/final/$FINAL_ID" \
+  --reports-output reports/final-review-next
+```
+
+Inspect every rendered page in qa/. Pass a JSON receipt with reviewer,
+pdf_sha256 and every page's page/image_sha256/status=passed using
+--accept-visual-review RECEIPT.json with the same command. Until those exact PDF
+and image hashes pass, the report remains awaiting_visual_review. An optional
+--config can change reporting precision, while scientific policies must match;
+replay values are rechecked at that precision without fitting.
+
+```bash
+python scripts/package_final_artifacts.py \
+  --run "data/experiments/final/$FINAL_ID" \
+  --report "reports/final-review-v3/$FINAL_ID" \
+  --proposal ProjectProposal.md --output reports/final-package-next
+```
+
+The packager requires a fresh output and checks every whitelisted file hash.
+--instructions can supply verified source/time/deadline/timezone/format/participants
+and retained evidence; --require-submission-ready rejects missing verification.
+It performs no external submission, upload, staging, commit or push.
+
 ## Repository and next work
 
 Application code, experiment configurations, dependency records, tests, and
@@ -325,8 +423,9 @@ proposal, specification, and agent documents remain local and ignored, including
 report remains tracked. Links to other reports refer to local generated files.
 Required course documents are packaged separately.
 
-Next comes final evaluation of the frozen selected pipeline on 2021–2025, after
-refitting through the permitted 2020 cutoff. Keep those outcomes out of tuning.
+The frozen final evaluation and independent replay are complete. Generated report
+and package artifacts remain local; current delivery-instruction verification is
+separate from scientific acceptance. Keep final outcomes out of further tuning.
 
 ## Data source
 
