@@ -132,7 +132,10 @@ class HistoryRunnerTests(unittest.TestCase):
             import os
             if os.environ.get('HISTORY_FIXTURE_RECEIPT'):
                 atomic_json(Path(os.environ['HISTORY_FIXTURE_RECEIPT']),{'fixture_only':True,'ablation':ablation,'interruptions_tested':['SIGINT','SIGTERM'],'immutable_resume_verified':True,'tests_passed_before_deliberate_corruption':True})
-            metric=next(run.glob('cells/*/*/attempts/*/metrics.json'));metric.write_text('{}')
+            saved_root={str(q):file_hash(q) for q in run.rglob('*') if q.is_file()}
+            summary=self.runner(config,history,reference,p/'runs','summarize',True);self.assertEqual(summary.returncode,0,summary.stderr)
+            self.assertEqual(saved_root,{str(q):file_hash(q) for q in run.rglob('*') if q.is_file()})
+            metric=next(run.glob('cells/*/*/attempts/*/completion.json')).parent/'metrics.json';metric.write_text('{}')
             bad=self.runner(config,history,reference,p/'runs','summarize',True);self.assertEqual(bad.returncode,3,bad.stderr)
 
 class ExposureTests(unittest.TestCase):
@@ -164,3 +167,155 @@ class ExposureTests(unittest.TestCase):
             hashes={str(q):file_hash(q) for q in confirmation}
             again=helper.runner(config,history,reference,p/'runs','confirm',True);self.assertEqual(again.returncode,0,again.stderr)
             self.assertEqual((run/'exposures.jsonl').read_bytes(),exposures);self.assertEqual(hashes,{str(q):file_hash(q) for q in confirmation})
+
+class OwnedWorkerRecoveryTests(unittest.TestCase):
+    def test_live_orphan_blocks_retry_and_reused_pid_is_not_killed(self):
+        import socket
+        from unittest.mock import patch,MagicMock
+        from scripts.forecasting import artifacts as a
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d);dead=987650;worker=987651
+            atomic_json(p/'status.json',{'status':'running','owner':{'host':socket.gethostname(),'pid':dead,'created':1.}})
+            atomic_json(p/'worker_ownership.json',{'schema_version':1,'phase':'released','supervisor':{'host':socket.gethostname(),'pid':dead,'created':1.},'worker':{'host':socket.gethostname(),'pid':worker,'created':2.},'process_group':worker})
+            def proc(pid):
+                if pid==dead:raise a.psutil.NoSuchProcess(pid)
+                return MagicMock(create_time=lambda:2.,status=lambda:a.psutil.STATUS_RUNNING)
+            with patch.object(a.psutil,'Process',side_effect=proc),patch.object(a,'owned_group_alive',return_value=True),self.assertRaises(WorkflowError):a.recover_attempt(p,'x')
+            with patch.object(a.psutil,'Process',side_effect=lambda pid:MagicMock(create_time=lambda:3.,status=lambda:a.psutil.STATUS_RUNNING)),patch.object(a,'owned_group_alive',return_value=False),patch.object(a.os,'killpg') as kill:
+                self.assertEqual(a.recover_attempt(p,'x')['status'],'interrupted');kill.assert_not_called()
+    def test_killed_supervisor_leaves_registered_worker_protected(self):
+        import subprocess,time,os,signal,psutil
+        from scripts.forecasting.artifacts import recover_attempt,read_json
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d);script="""import sys,time
+from pathlib import Path
+from scripts.forecasting.artifacts import atomic_json,process_identity,load_config
+from scripts.forecasting.history_experiments import supervised_history_worker
+p=Path(sys.argv[1]);c=load_config('configs/model_comparison.json');c['resources'].update(min_available_memory_bytes=1,min_free_staging_bytes=1)
+atomic_json(p/'status.json',{'status':'running','owner':process_identity()})
+supervised_history_worker([sys.executable,'-c','import pathlib,sys,time;pathlib.Path(sys.argv[1]).write_text("ready");time.sleep(30)',str(p/'scientific_started')],c,p)
+"""
+            parent=subprocess.Popen([sys.executable,'-c',script,str(p)],cwd=ROOT,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,text=True)
+            owner=None
+            try:
+                deadline=time.monotonic()+15
+                while time.monotonic()<deadline and parent.poll() is None:
+                    q=p/'worker_ownership.json'
+                    if q.exists():
+                        candidate=read_json(q)
+                        if candidate.get('phase')=='released':
+                            owner=candidate
+                            if (p/'scientific_started').exists():break
+                    time.sleep(.02)
+                self.assertIsNotNone(owner);self.assertTrue((p/'scientific_started').exists())
+                parent.kill();parent.communicate(timeout=10)
+                partial=read_json(p/'resources.partial.json');self.assertGreater(partial['preflight']['machine_memory_bytes'],0);self.assertEqual(partial['status'],'running')
+                with self.assertRaises(WorkflowError):recover_attempt(p,'x')
+            finally:
+                if parent.poll() is None:parent.terminate();parent.communicate(timeout=10)
+                if owner:
+                    try:
+                        worker=psutil.Process(owner['worker']['pid'])
+                        if worker.create_time()==owner['worker']['created']:os.killpg(owner['process_group'],signal.SIGTERM)
+                    except (psutil.NoSuchProcess,ProcessLookupError):pass
+            deadline=time.monotonic()+5
+            while time.monotonic()<deadline:
+                try:
+                    state=recover_attempt(p,'x');break
+                except WorkflowError:time.sleep(.02)
+            else:self.fail('Stopped owned worker still blocks recovery')
+            self.assertEqual(state['status'],'interrupted')
+
+class ConfirmationPublicationTests(unittest.TestCase):
+    def test_partial_verifier_cannot_reuse_completed_markers(self):
+        from unittest.mock import patch
+        from scripts.forecasting import history_experiments as h
+        freeze={'id':'f'}
+        with patch.object(h,'validate_freeze',return_value=freeze),patch.object(Path,'exists',return_value=True),patch.object(h,'validate_manifest'),patch.object(h,'verify_saved_evidence',return_value={'status':'partial'}),self.assertRaises(WorkflowError):
+            h.freeze_or_confirm('confirm',Path('/fixture'),'e',{}, {},'/reports')
+    def test_failed_verification_and_interrupted_publication_repair_without_fits(self):
+        from unittest.mock import patch
+        from scripts.forecasting import history_experiments as h
+        from scripts.forecasting.history_splits import history_paths
+        from scripts.forecasting.artifacts import read_json,file_hash
+        helper=HistoryRunnerTests()
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d);cfg,config,_,reference,history,_=history_fixture(p,self)
+            for stage in ['pilot','full','freeze']:
+                result=helper.runner(config,history,reference,p/'runs',stage,stage!='pilot');self.assertEqual(result.returncode,0,result.stderr)
+            root=next((p/'runs').iterdir());_,paths=history_paths(history/'history_manifest.json')
+            for failure in ['partial','exception']:
+                with patch.object(h,'verify_saved_evidence',return_value={'status':'partial'} if failure=='partial' else None,side_effect=WorkflowError('injected verification failure') if failure=='exception' else None),self.assertRaises(WorkflowError):h.freeze_or_confirm('confirm',root,root.name,cfg,paths,p/'reports')
+                self.assertFalse((root/'confirmation_completion.json').exists());self.assertFalse((root/'selected_completion.json').exists());self.assertFalse((root/'selected_configuration.json').exists())
+            completed=list(root.glob('cells/*/confirmation/attempts/*/completion.json'));self.assertEqual(len(completed),2);hashes={str(q):file_hash(q) for q in completed}
+            original_publish=h.publish_manifest
+            def broken(directory,name,*args,**kwargs):
+                if name=='selected_completion.json':raise OSError('injected publication failure')
+                return original_publish(directory,name,*args,**kwargs)
+            with patch.object(h,'publish_manifest',side_effect=broken),self.assertRaises(OSError):h.freeze_or_confirm('confirm',root,root.name,cfg,paths,p/'reports')
+            journal=(root/'exposures.jsonl').read_bytes();self.assertEqual(h.read_exposures(root)[-1]['state'],'completed')
+            with patch.object(h,'execute_cell',side_effect=AssertionError('must not fit during repair')):
+                h.freeze_or_confirm('confirm',root,root.name,cfg,paths,p/'reports')
+                h.freeze_or_confirm('confirm',root,root.name,cfg,paths,p/'reports')
+            self.assertEqual(hashes,{str(q):file_hash(q) for q in completed});self.assertEqual(journal,(root/'exposures.jsonl').read_bytes())
+            self.assertEqual(read_json(p/'reports'/root.name/'acceptance.json')['status'],'passed')
+
+class StagingFilesystemTests(unittest.TestCase):
+    def test_output_disk_floor_blocks_before_worker(self):
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        from scripts.forecasting import artifacts as a,history_experiments as h
+        cfg=load_history_config(ROOT/'configs/history_experiments.json');cfg['resources'].update(min_available_memory_bytes=1,min_free_staging_bytes=10)
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d);repo=p/'repo';repo.mkdir();stage=p/'other-volume';stage.mkdir()
+            def disk(path):return SimpleNamespace(free=1 if Path(path).resolve()==stage.resolve() else 10**12)
+            with patch.object(a.psutil,'disk_usage',side_effect=disk),patch.object(a.subprocess,'Popen',side_effect=AssertionError('Worker must not launch before staging preflight')) as launch,self.assertRaises(WorkflowError) as failure:h.supervised_history_worker(['fixture'],cfg,stage,cwd=repo)
+            launch.assert_not_called();self.assertEqual(failure.exception.code,4)
+            record=__import__('json').loads((stage/'resources.json').read_text());self.assertEqual(record['preflight']['checked_staging_path'],str(stage.resolve()));self.assertEqual(record['preflight']['free_staging_bytes'],1)
+    def test_full_repository_disk_does_not_replace_staging_measurement(self):
+        from unittest.mock import patch,MagicMock
+        from types import SimpleNamespace
+        from scripts.forecasting import artifacts as a
+        cfg=load_history_config(ROOT/'configs/history_experiments.json')['resources'];cfg.update(min_available_memory_bytes=1,min_free_staging_bytes=10)
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d);repo=p/'repo';repo.mkdir();stage=p/'other-volume';stage.mkdir();child=MagicMock();child.poll.return_value=0;child.communicate.return_value=('',None);child.returncode=0
+            with patch.object(a.psutil,'disk_usage',side_effect=lambda path:SimpleNamespace(free=10**12 if Path(path).resolve()==stage.resolve() else 1)),patch.object(a.subprocess,'Popen',return_value=child):
+                code,_,record=a.supervise(['fixture'],cfg,cwd=repo,staging_path=stage)
+            self.assertEqual(code,0);self.assertEqual(record['preflight']['checked_staging_path'],str(stage.resolve()))
+
+class OwnershipAndJournalConsistencyTests(unittest.TestCase):
+    def test_rejected_foreign_owner_preserves_existing_diagnostics(self):
+        from scripts.forecasting import artifacts as a,history_experiments as h
+        cfg=load_history_config(ROOT/'configs/history_experiments.json')
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)
+            for name in ['resources.json','resources.partial.json']:atomic_json(p/name,{'previous':'retain'})
+            atomic_json(p/'worker_ownership.json',{'schema_version':1,'phase':'released','supervisor':{},'worker':{'host':'foreign-host','pid':1,'created':0.},'process_group':1})
+            before={q.name:q.read_bytes() for q in p.iterdir()}
+            with self.assertRaises(WorkflowError):h.supervised_history_worker(['never-launch'],cfg,p)
+            self.assertEqual(before,{q.name:q.read_bytes() for q in p.iterdir()})
+    def test_journal_binding_requires_reservation_and_one_ordered_transition(self):
+        from unittest.mock import patch
+        from scripts.forecasting import history_experiments as h
+        freeze={'source_sha256':'s','history_identity':'h','confirmation':{'evaluation_end':'2020-12-31'}};pop={'freeze_hash':hash_object(freeze),'exposure_id':'e','key_sha256':'k','scored_rows':1}
+        digest=hash_object({'key_sha256':'k','scored_rows':1})
+        def event(state):return {'exposure_id':'e','attempt_id':'a','state':state,'freeze_hash':hash_object(freeze),'source_sha256':'s','history_identity':'h','boundaries':freeze['confirmation'],'population_status':'pending' if state=='reserved' else 'verified','population_hash':None if state=='reserved' else digest}
+        valid=[event(s) for s in ['reserved','population_bound','running','completed']]
+        with patch.object(h,'read_exposures',return_value=valid):h.validate_confirmation_exposure('/fixture',freeze,pop,'e')
+        for states in [['population_bound','running','completed'],['reserved','population_bound','population_bound','running','completed']]:
+            with patch.object(h,'read_exposures',return_value=[event(s) for s in states]),self.assertRaises(WorkflowError):h.validate_confirmation_exposure('/fixture',freeze,pop,'e')
+
+class ReadOnlyReporterExitTests(unittest.TestCase):
+    def test_summary_error_is_reraised_without_mutating_experiment(self):
+        import importlib.util,contextlib,os
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        sys.path.insert(0,str(ROOT/'scripts'))
+        try:
+            spec=importlib.util.spec_from_file_location('history_cli_regression',ROOT/'scripts/run_history_experiments.py');cli=importlib.util.module_from_spec(spec);spec.loader.exec_module(cli)
+        finally:sys.path.pop(0)
+        cfg=load_history_config(ROOT/'configs/history_experiments.json');manifest={'producer':{'reference_identity':'r'},'identity':'h','history_table':'table','artifacts':{'table':'sha'}}
+        args=SimpleNamespace(config=Path('/cfg'),history_manifest=Path('/history'),reference_run=Path('/reference'),output=Path('/fixture'),reports_output=Path('/reports'),stage='summarize',resume=True)
+        with patch.dict(os.environ),patch.object(cli,'load_history_config',return_value=cfg),patch.object(cli,'history_paths',return_value=(manifest,{})),patch.object(cli,'provenance',return_value={}),patch.object(cli.experiments,'history_runtime_provenance',return_value={}),patch.object(cli,'validate_manifest',return_value={'identity':'r'}),patch.object(cli,'run_lock',return_value=contextlib.nullcontext()),patch.object(Path,'exists',return_value=True),patch.object(Path,'iterdir',return_value=iter([])),patch.object(Path,'mkdir'),patch.object(cli,'atomic_json') as write,patch.object(cli,'run_locked',side_effect=cli.WorkflowError('corrupt accepted artifact')):
+            with self.assertRaises(cli.WorkflowError):cli.run(args)
+            write.assert_not_called()
