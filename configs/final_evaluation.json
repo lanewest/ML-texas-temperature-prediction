@@ -1,0 +1,133 @@
+{
+  "schema_version": 1,
+  "feature": "003-final-evaluation",
+  "seed": 151,
+  "accepted_selection": {
+    "experiment_id": "e1c783b12dba5c3f1445eadc7ba8db99d5ea63cf99baa792229f9b7b9b38396a",
+    "candidate_id": "expanded_1950",
+    "history_identity": "261f6ac486c34cc7a4234a96b17e4c1e4a3bea97eea623f716bb297a057f8df5",
+    "source_sha256": "a0b2d8faf12ffc8705436c5f8a590cc46168135d1dcb1a6c9ff951c498f4bead",
+    "feature_and_model_policy": "copy_exactly_from_verified_handoff",
+    "final_methods": [
+      "persistence",
+      "selected"
+    ]
+  },
+  "split": {
+    "training_start": "1950-01-01",
+    "training_target_end": "2020-12-30",
+    "first_issue_day": "2020-12-31",
+    "evaluation_start": "2021-01-01",
+    "evaluation_end": "2025-12-31",
+    "assignment": "target_date",
+    "model_fixed_during_evaluation": true
+  },
+  "eligibility": {
+    "finite_current_tmax": true,
+    "finite_exact_next_day_target": true,
+    "drop_for_other_missing_predictors": false
+  },
+  "availability": {
+    "assumption": "retrospective_after_issue_day_daily_summary_available",
+    "publication_availability_verified": false
+  },
+  "extremes": {
+    "population": "selected_eligible_training_targets",
+    "pooling": "equal_station_day_row_weights",
+    "quantiles": [
+      0.05,
+      0.95
+    ],
+    "method": "linear",
+    "cold_operator": "<=",
+    "hot_operator": ">=",
+    "record_overlap": true
+  },
+  "representatives": {
+    "stations": 4,
+    "coordinates": "eligible_training_station_medians",
+    "quadrants": "unweighted_station_coordinate_medians",
+    "equal_coordinate_side": "north_or_east",
+    "rank": [
+      "descending_recent_training_coverage",
+      "ascending_station_id"
+    ],
+    "coverage_start": "2016-01-01",
+    "coverage_end": "2020-12-30",
+    "coverage_denominator": "all_calendar_days_in_declared_interval",
+    "fill": "remaining_coordinate_bearing_stations_same_rank",
+    "display_start": "2023-01-01",
+    "display_end": "2023-12-31",
+    "replace_absent_after_test_access": false
+  },
+  "large_errors": {
+    "count": 10,
+    "rank": [
+      "descending_selected_absolute_error",
+      "ascending_station_id",
+      "ascending_target_date"
+    ]
+  },
+  "bootstrap": {
+    "method": "paired_non_circular_moving_calendar_blocks",
+    "block_days": 30,
+    "replicates": 2000,
+    "pilot_replicates": 100,
+    "generator": "PCG64",
+    "seed": 151,
+    "estimands": [
+      "selected_minus_persistence_mae_c",
+      "selected_mae_c",
+      "persistence_mae_c",
+      "mae_skill"
+    ],
+    "quantile_probabilities": [
+      0.025,
+      0.975
+    ],
+    "quantile_method": "linear",
+    "min_valid_fraction": 0.99,
+    "include_zero_row_dates": true,
+    "all_stations_together": true,
+    "additional_fits": 0,
+    "max_seconds": 900,
+    "projection_contingency": 1.25
+  },
+  "reproduction": {
+    "independent_replays": 1,
+    "rebuild_pipeline": true,
+    "linked_exposure_kind": "reproducibility_replay",
+    "exact_training_and_scored_keys": true,
+    "prediction_rtol": 1e-10,
+    "prediction_atol": 1e-08,
+    "published_metric_strings_match": true,
+    "replace_primary": false
+  },
+  "resources": {
+    "workers": 1,
+    "openmp_threads": 4,
+    "blas_threads": 1,
+    "batch_rows": 100000,
+    "rss_sample_seconds": 0.1,
+    "max_tree_rss_bytes": 10737418240,
+    "min_available_memory_bytes": 3221225472,
+    "min_free_staging_bytes": 10737418240,
+    "max_refit_seconds": 5400,
+    "max_score_seconds": 5400,
+    "max_projected_scientific_seconds": 28800,
+    "projection_contingency": 1.25,
+    "automatic_sampling": false
+  },
+  "reporting": {
+    "temperature_and_error_decimals": 6,
+    "fraction_decimals": 6,
+    "percentage_decimals": 2,
+    "counts": "integers",
+    "scatter": "full_population_hexbin",
+    "hexbin_gridsize": 60,
+    "figure_dpi": 300,
+    "pdf_visual_review_required": true,
+    "generated_outputs_git_tracking_required": false
+  },
+  "test_informed_changes": "reject_new_primary_require_separate_exploratory_scope"
+}
