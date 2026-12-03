@@ -15,6 +15,7 @@ from . import final_experiments as ex
 
 
 def checked_entry(root, relative):
+    # Accept only declared package files within the permitted source directory.
     original_root = Path(root)
     root = original_root.resolve()
     p = PurePosixPath(relative)
@@ -53,6 +54,7 @@ def checked_entry(root, relative):
 
 
 def instruction_status(value):
+    # Keep the document-requirement review separate from package preparation.
     if value is None or value.get("status") != "verified":
         return {
             "instructions_status": "unverified",
@@ -120,6 +122,7 @@ def instruction_status(value):
 def package_artifacts(
     run, report, proposal, output, instructions=None, require_submission_ready=False
 ):
+    # Copy only whitelisted, verified report artifacts into the handoff package.
     root = Path(run).resolve()
     report = Path(report).resolve()
     output = Path(output).resolve()
@@ -143,6 +146,7 @@ def package_artifacts(
     output.mkdir(parents=True)
     entries = {}
 
+    # Validate every copied file and record its role and checksum.
     def copy(source, name, base):
         source = checked_entry(base, str(Path(source).relative_to(base)))
         destination = output / name

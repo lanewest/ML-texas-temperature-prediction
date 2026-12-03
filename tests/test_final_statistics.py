@@ -11,6 +11,8 @@ from scripts.forecasting.artifacts import WorkflowError
 
 
 def predictions():
+
+    # Keep paired predictions on known dates so grouped totals are checkable.
     dates = pd.to_datetime(
         ["2021-01-01", "2021-04-01", "2021-07-01", "2021-10-01", "2021-01-01"]
     )

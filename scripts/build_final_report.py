@@ -10,6 +10,7 @@ from scripts.forecasting.final_reporting import build_report
 
 
 def main():
+    # Parse report destinations and build or visually accept a source-bound report.
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", type=Path, required=True)
     parser.add_argument("--reports-output", type=Path, required=True)

@@ -41,6 +41,7 @@ FIELDS = [
 
 
 def selection(url, start=None, end=None):
+    # Validate the requested NOAA bounds, variables, and date range.
     parsed = urllib.parse.urlparse(url)
     if parsed.hostname != "www.ncei.noaa.gov" or "/daily-summaries/" not in parsed.path:
         raise ValueError("Use a NOAA daily-summaries search URL.")
@@ -66,6 +67,7 @@ def selection(url, start=None, end=None):
 
 
 def months(first, last):
+    # Yield inclusive monthly request windows within the selected dates.
     while first <= last:
         stop = min(
             last,
@@ -111,6 +113,7 @@ def discover(bbox, first, last, output, timeout):
 
 
 def request_url(stations, first, last):
+    # Construct one API request using the selected stations and monthly dates.
     return (
         API
         + "?"
@@ -152,7 +155,10 @@ def validate(path, first, last):
 
 
 def fetch(url, dest, first, last, timeout=180, attempts=5):
+    # Retry one monthly request while preserving successful downloaded batches.
     temp = dest.with_suffix(dest.suffix + ".part")
+
+    # Retry transport failures without accepting an incomplete monthly file.
     for attempt in range(attempts):
         try:
             req = urllib.request.Request(
@@ -211,6 +217,8 @@ def combine(parts, output):
     rows = complete = valid = flagged = 0
     stations = set()
     try:
+
+        # Write validated batches into one compressed output.
         with gzip.open(temp, "wt", encoding="utf-8", newline="") as handle:
             writer = csv.DictWriter(handle, fieldnames=FIELDS)
             writer.writeheader()
@@ -247,6 +255,7 @@ def combine(parts, output):
 
 
 def main():
+    # Parse download options and resume only batches bound to the same selection.
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--search-url", default=DEFAULT_URL)
     parser.add_argument(

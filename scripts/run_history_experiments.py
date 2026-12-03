@@ -2,6 +2,7 @@
 
 import os
 
+# Set thread limits before importing numerical libraries.
 for k, v in {
     "OMP_NUM_THREADS": "4",
     "OPENBLAS_NUM_THREADS": "1",
@@ -29,6 +30,8 @@ from forecasting import history_experiments as experiments
 
 
 def run_locked(a, cfg, m, paths, payload, eid, root, reporter):
+    # Prepare shared populations, enforce the pilot, and run the history matrix.
+    # Here a is CLI options, cfg is validated policy, and eid is run identity.
     if (root / "experiment.json").exists():
         if read_json(root / "experiment.json")["identity"] != eid:
             raise WorkflowError("Experiment identity mismatch", 2)
@@ -47,6 +50,8 @@ def run_locked(a, cfg, m, paths, payload, eid, root, reporter):
     reference = Path(a.reference_run).resolve()
     validate_manifest(reference / "completion.json")
     validate_manifest(reference / "population/completion.json")
+
+    # Freeze shared validation keys before comparing historical representations.
     pop = root / "population"
     if (pop / "completion.json").exists():
         validate_manifest(pop / "completion.json", eid)
@@ -68,6 +73,8 @@ def run_locked(a, cfg, m, paths, payload, eid, root, reporter):
         for s in cfg["training_starts"]
     ]
     experiments.collect_cells(root, eid, cfg)
+
+    # Keep freeze and confirmation stages separate from the tuning matrix.
     if a.stage in ["freeze", "confirm"]:
         return experiments.freeze_or_confirm(
             a.stage, root, eid, cfg, paths, a.reports_output
@@ -83,6 +90,8 @@ def run_locked(a, cfg, m, paths, payload, eid, root, reporter):
         return result
     if (root / "completion.json").exists():
         validate_manifest(root / "completion.json", eid)
+
+    # Require a passed pilot before running the complete serial matrix.
     if a.stage == "full":
         if not (root / "pilot_completion.json").exists():
             raise WorkflowError(
@@ -118,6 +127,8 @@ def run_locked(a, cfg, m, paths, payload, eid, root, reporter):
             },
         )
         return result
+
+    # Run the declared pilot cells and project full execution cost.
     cells = [
         experiments.execute_cell(root, eid, cfg, paths["history_table"], cell)
         for cell in experiments.pilot_cells(cfg)
@@ -154,6 +165,7 @@ def run_locked(a, cfg, m, paths, payload, eid, root, reporter):
 
 
 def run(a):
+    # Validate accepted parents and lock the requested history experiment.
     cfg = load_history_config(a.config)
     os.environ.update(thread_env(cfg["resources"]))
     m, paths = history_paths(a.history_manifest)
@@ -215,6 +227,7 @@ def run(a):
 
 
 def main():
+    # Parse history-runner options and dispatch worker or supervisor execution.
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--history-manifest", type=Path)
     p.add_argument("--reference-run", type=Path)

@@ -6,6 +6,7 @@ from .artifacts import WorkflowError
 
 
 def error_sums(target, prediction):
+    # Accumulate signed, absolute, and squared errors in float64 precision.
     y = np.asarray(target, dtype="float64")
     p = np.asarray(prediction, dtype="float64")
     if (
@@ -16,6 +17,8 @@ def error_sums(target, prediction):
         or not np.isfinite(p).all()
     ):
         raise WorkflowError("Empty, mismatched or nonfinite predictions/targets")
+
+    # Use prediction minus observation so positive bias means overprediction.
     err = p - y
     return {
         "n": len(y),
@@ -26,9 +29,12 @@ def error_sums(target, prediction):
 
 
 def aggregate_metrics(records, baseline_mae=None):
+    # Pool error totals before calculating MAE, RMSE, bias, and skill.
     n = sum(r["n"] for r in records)
     if not n:
         raise WorkflowError("No scored rows")
+
+    # Pool error sums rather than averaging fold metrics with unequal row counts.
     sums = {
         k: sum(r[k] for r in records)
         for k in ["sum_abs_error", "sum_squared_error", "sum_error"]
@@ -41,6 +47,8 @@ def aggregate_metrics(records, baseline_mae=None):
         "rmse_c": math.sqrt(sums["sum_squared_error"] / n),
         "bias_c": sums["sum_error"] / n,
     }
+
+    # Report relative MAE skill only when the persistence denominator is positive.
     if baseline_mae is not None:
         result["mae_skill"] = 1 - mae / baseline_mae if baseline_mae > 0 else None
         if baseline_mae == 0:
@@ -53,6 +61,7 @@ def persistence_report(table, audit, config):
     from .splits import fold_masks
     from .artifacts import ROOT, read_json
 
+    # Reproduce the reference baseline on each chronological fold.
     frame = pd.read_parquet(
         table, columns=["STATION", "DATE", "target_date", "target_tmax", "TMAX"]
     )
@@ -82,6 +91,8 @@ def persistence_report(table, audit, config):
                 "publication_availability_verified": False,
             }
         )
+
+    # Require the historical baseline unless a population change is documented.
     expected = config["reference_baseline"]
     matches = all(
         s["scored_rows"] == n and s["persistence_mae_c"] == m
@@ -106,6 +117,7 @@ def persistence_report(table, audit, config):
 
 
 def rank_candidates(records):
+    # Rank complete candidates by unrounded error, runtime, and identifier.
     groups = {}
     for r in records:
         if r.get("status") != "completed":
@@ -136,6 +148,7 @@ def rank_candidates(records):
 def prediction_metrics(frame, predictions, keys):
     import pandas as pd
 
+    # Require the frozen scored keys before calculating grouped errors.
     actual = list(
         zip(
             frame.STATION.astype(str),
@@ -150,6 +163,8 @@ def prediction_metrics(frame, predictions, keys):
     )
     if actual != expected or len(actual) != len(set(actual)):
         raise WorkflowError("Predictions do not match frozen ordered scored keys")
+
+    # Compare both methods on the same frozen observations.
     baseline = aggregate_metrics([error_sums(frame.target_tmax, frame.TMAX)])
     result = aggregate_metrics(
         [error_sums(frame.target_tmax, predictions)], baseline["mae_c"]
@@ -158,6 +173,8 @@ def prediction_metrics(frame, predictions, keys):
     target = frame.target_tmax.to_numpy(dtype="float64")
     stations = []
     seasons = []
+
+    # Calculate per-station errors without changing pooled observation weights.
     for sid, idx in frame.groupby("STATION", sort=True).indices.items():
         stations.append(
             {
@@ -165,6 +182,8 @@ def prediction_metrics(frame, predictions, keys):
                 **aggregate_metrics([error_sums(target[idx], p[idx])]),
             }
         )
+
+    # Assign target dates to the fixed calendar seasons.
     months = pd.to_datetime(frame.target_date).dt.month.to_numpy()
     for season, values in [
         ("DJF", [12, 1, 2]),
@@ -200,6 +219,7 @@ def fit_cell(request):
     )
     from .splits import fold_masks
 
+    # Fit one fresh candidate on training rows and score its later validation rows.
     cfg = request["config"]
     fold = request["fold"]
     candidate = request["candidate"]
@@ -207,6 +227,8 @@ def fit_cell(request):
     cols = list(
         dict.fromkeys(["STATION", "DATE", "target_date", "target_tmax", *FEATURES])
     )
+
+    # Load only the dates and columns needed by this fold.
     frame = pd.read_parquet(
         request["input"],
         columns=cols,
@@ -221,6 +243,8 @@ def fit_cell(request):
         pd.to_datetime(frame.target_date)
     ):
         raise WorkflowError("Invalid target-date alignment")
+
+    # Separate training targets from later scored targets before fitting.
     train, val = fold_masks(frame, fold)
     scored = (
         frame.loc[val].sort_values(["STATION", "target_date"]).reset_index(drop=True)
@@ -232,6 +256,8 @@ def fit_cell(request):
         != metadata["key_sha256"]
     ):
         raise WorkflowError("Population key integrity mismatch")
+
+    # Create a new estimator and record parameters before the timed fit.
     model = make_model(candidate, cfg)
     fit_seconds = 0.0
     atomic_json(
@@ -244,6 +270,8 @@ def fit_cell(request):
             "recorded_before_fit": True,
         },
     )
+
+    # Persistence copies current TMAX and requires no training.
     if model is None:
         start = time.monotonic()
         prediction = scored.TMAX.to_numpy(dtype="float64")
@@ -262,6 +290,8 @@ def fit_cell(request):
             scored[FEATURES].to_numpy(dtype="float32", copy=True)
         )
         predict_seconds = time.monotonic() - start
+
+    # Calculate pooled, station, and seasonal evidence from saved scored keys.
     metrics, station, season = prediction_metrics(scored, prediction, keys)
     metrics.update(
         candidate_id=candidate["id"],
@@ -290,6 +320,7 @@ def fit_cell(request):
 def pilot_projection(cells, populations, cfg):
     from .models import candidates
 
+    # Estimate full execution cost from the accepted pilot measurements.
     byid = {c["metrics"]["candidate_id"]: c for c in cells}
     first = populations[0]
     estimates = []
@@ -358,9 +389,12 @@ def collect_cells(run_dir, experiment_id, cfg):
     )
     from .models import candidates
 
+    # Collect verified results and retain the state of unfinished attempts.
     root = Path(run_dir)
     records = []
     states = []
+
+    # Review each planned cell while retaining incomplete attempt diagnostics.
     for fold in cfg["folds"]:
         population = read_json(root / "population" / (fold["id"] + ".json"))
         for candidate in candidates(cfg):
@@ -421,6 +455,7 @@ def summarize_experiment(run_dir, experiment_id, cfg, reports_root):
     from .artifacts import atomic_json, read_json
     from .models import candidates
 
+    # Build comparison reports from saved predictions without fitting models.
     root = Path(run_dir)
     cells, states = collect_cells(root, experiment_id, cfg)
     declared = candidates(cfg)

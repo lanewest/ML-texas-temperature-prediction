@@ -29,6 +29,8 @@ class ModelTests(unittest.TestCase):
     def test_training_only_statistics_empty_and_late_missingness(self):
         c = candidates(self.cfg)[1]
         model = make_model(c, self.cfg)
+
+        # Include an empty training column and a partially missing predictor.
         x = np.tile(np.arange(13, dtype="float32"), (30, 1))
         x[:, 0] = np.nan
         x[:, 1] = np.arange(30)
@@ -37,10 +39,14 @@ class ModelTests(unittest.TestCase):
         model.fit(x, y)
         before = model.named_steps["imputer"].statistics_.copy()
         self.assertEqual(before[0], 0)
+
+        # Use extreme held-out values to detect accidental preprocessing refits.
         z = np.full((3, 13), 1e6, dtype="float32")
         z[:, 3] = np.nan
         pred = model.predict(z)
         self.assertTrue(np.isfinite(pred).all())
+
+        # Require validation prediction to leave training statistics unchanged.
         np.testing.assert_array_equal(before, model.named_steps["imputer"].statistics_)
         self.assertNotIn(3, model.named_steps["imputer"].indicator_.features_)
         meta = fit_metadata(model, c, FEATURES)
@@ -57,6 +63,8 @@ class ModelTests(unittest.TestCase):
         model = make_model(candidates(self.cfg)[4], self.cfg)
         model.fit(x, np.arange(30, dtype="float32"))
         self.assertTrue(np.isfinite(model.predict(x)).all())
+
+        # Distinguish supported partial missingness from an entirely empty column.
         x[:, 0] = np.nan
         with self.assertRaisesRegex(WorkflowError, "entirely missing"):
             validate_boosting_training(x, FEATURES)

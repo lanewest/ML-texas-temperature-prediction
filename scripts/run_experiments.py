@@ -9,6 +9,7 @@ import signal
 import sys
 import time
 
+# Set thread limits before importing numerical libraries.
 for k, v in {
     "OMP_NUM_THREADS": "4",
     "OPENBLAS_NUM_THREADS": "1",
@@ -40,6 +41,7 @@ from forecasting.artifacts import (
 
 
 def cell_identity(experiment_id, candidate, fold):
+    # Derive an identity for one candidate and chronological fold.
     return hash_object(
         {
             "experiment_id": experiment_id,
@@ -50,6 +52,7 @@ def cell_identity(experiment_id, candidate, fold):
 
 
 def execute_cell(run_dir, experiment_id, cfg, input_path, candidate, fold, resume):
+    # Reuse verified results or supervise a fresh immutable candidate attempt.
     parent = run_dir / "cells" / candidate["id"] / fold["id"] / "attempts"
     parent.mkdir(parents=True, exist_ok=True)
     identity = cell_identity(experiment_id, candidate, fold)
@@ -68,6 +71,8 @@ def execute_cell(run_dir, experiment_id, cfg, input_path, candidate, fold, resum
                     "attempt": str(a),
                     "reused": True,
                 }
+
+    # Create a new attempt rather than modifying earlier worker evidence.
     attempt = parent / f"{len(attempts)+1:04d}"
     attempt.mkdir()
     request = {
@@ -99,6 +104,8 @@ def execute_cell(run_dir, experiment_id, cfg, input_path, candidate, fold, resum
         },
     )
     print(f'Running {candidate["id"]} / {fold["id"]}', file=sys.stderr, flush=True)
+
+    # Supervise one candidate and publish acceptance only after verification.
     try:
         code, stdout, resources = supervise(
             [
@@ -184,6 +191,7 @@ def run_locked(args, cfg, prepared, payload, experiment_id, run_dir, table):
         summarize_experiment,
     )
 
+    # Freeze populations, enforce the pilot gate, and execute the planned cells.
     prov = payload["provenance"]
     if (run_dir / "experiment.json").exists():
         if read_json(run_dir / "experiment.json")["identity"] != experiment_id:
@@ -227,6 +235,8 @@ def run_locked(args, cfg, prepared, payload, experiment_id, run_dir, table):
     all_candidates = candidates(cfg)
     if args.stage == "summarize":
         return summarize_experiment(run_dir, experiment_id, cfg, args.reports_output)
+
+    # Require the measured pilot gate before running the full comparison.
     if args.stage == "full":
         if not (run_dir / "pilot_completion.json").exists():
             raise WorkflowError(
@@ -317,6 +327,7 @@ def run_locked(args, cfg, prepared, payload, experiment_id, run_dir, table):
 
 
 def run(args):
+    # Check inputs and hold the exclusive run lock throughout orchestration.
     cfg = load_config(args.config)
     os.environ.update(thread_env(cfg["resources"]))
     prepared = validate_manifest(args.preparation_manifest)
@@ -339,6 +350,8 @@ def run(args):
     }
     experiment_id = hash_object(payload)
     run_dir = Path(args.output).resolve() / experiment_id
+
+    # Hold the run lock while resolving stages and output reuse.
     with run_lock(run_dir.parent / ("." + experiment_id + ".lock")):
         if run_dir.exists() and any(run_dir.iterdir()) and not args.resume:
             raise WorkflowError("Experiment exists; use --resume", 2, "occupied_output")
@@ -372,6 +385,7 @@ def run(args):
 
 
 def main():
+    # Parse experiment options and return consistent status and failure codes.
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path)
     parser.add_argument("--preparation-manifest", type=Path)

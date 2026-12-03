@@ -22,6 +22,7 @@ class RepresentationTests(unittest.TestCase):
     def fixture(self):
         from scripts.forecasting.history_config import EXPANDED
 
+        # Create deterministic correlated, constant, and missing predictor columns.
         rng = np.random.default_rng(151)
         x = rng.normal(size=(240, len(EXPANDED)))
         x[:, 1] = x[:, 0]
@@ -43,6 +44,8 @@ class RepresentationTests(unittest.TestCase):
         self.assertEqual(t.output_names_[-11:], names[-11:])
         self.assertIn(names[77], t.metadata()["empty_training_columns"])
         before = t.metadata()
+
+        # Change held-out inputs without allowing the transform to learn from them.
         held = x[:4].copy()
         held[:, 0] = 10000
         held[:, 77] = 999
@@ -66,6 +69,8 @@ class RepresentationTests(unittest.TestCase):
             a = x[:, :77][:, keep].copy()
             median = np.nanmedian(a, axis=0)
             a = np.where(np.isnan(a), median, a)
+
+            # Compare the fold-local PCA against an independent sklearn reference.
             ref = PCA(
                 n_components=variance, svd_solver="covariance_eigh", whiten=False
             ).fit(StandardScaler().fit_transform(a))

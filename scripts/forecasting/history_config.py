@@ -3,6 +3,7 @@
 import copy, math
 from .artifacts import read_json, canonical, WorkflowError, re_full_sha, FEATURES
 
+# Keep the approved history experiment explicit, including resource limits.
 DEFAULT_CONFIG = {
     "schema_version": 1,
     "feature": "002-historical-experiments",
@@ -170,6 +171,7 @@ DEFAULT_CONFIG = {
         },
     ],
 }
+# Order the 77 temperature features before coverage and location context.
 TEMPERATURE = [
     "TMIN",
     "TMAX",
@@ -191,6 +193,7 @@ COMPACT = FEATURES.copy()
 
 
 def load_history_config(path):
+    # Allow only the declared history experiment and supported resource settings.
     c = read_json(path)
     try:
         default = copy.deepcopy(DEFAULT_CONFIG)

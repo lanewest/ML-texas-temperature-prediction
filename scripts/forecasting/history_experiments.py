@@ -22,6 +22,7 @@ from .artifacts import (
 
 
 def supervised_history_worker(command, cfg, attempt, cwd=None):
+    # Run one owned history worker and preserve failure resource evidence.
     try:
         code, stdout, resources = supervise(
             command,
@@ -42,6 +43,7 @@ def supervised_history_worker(command, cfg, attempt, cwd=None):
 
 
 def matrix(cfg):
+    # Enumerate the configured history representations, training starts, and folds.
     result = []
     for f in cfg["tuning_folds"]:
         result.append(
@@ -64,6 +66,7 @@ def matrix(cfg):
 
 
 def pilot_cells(cfg):
+    # Select the declared pilot cells before scheduling the complete matrix.
     return [
         c
         for c in matrix(cfg)
@@ -80,6 +83,7 @@ def pilot_cells(cfg):
 
 
 def rank_completed(records):
+    # Rank verified representations by unrounded pooled error and tie-breakers.
     eligible = [
         r
         for r in records
@@ -100,10 +104,12 @@ def rank_completed(records):
 
 
 def population_name(cell):
+    # Choose the population artifact name for this evaluation fold.
     return cell["fold"]["id"] + "_" + cell["fold"]["train_start"][:4]
 
 
 def cell_identity(experiment_id, cell):
+    # Bind one representation, training window, and fold to the run identity.
     return hash_object(
         {
             "experiment_id": experiment_id,
@@ -122,11 +128,14 @@ def fit_history_cell(req):
     from .splits import fold_masks
     from .experiments import prediction_metrics
 
+    # Fit a fresh training-only representation and model for one later period.
     cfg = req["config"]
     fold = req["fold"]
     representation = req["representation"]
     out = Path(req["attempt"])
     confirmation = fold["id"] == "confirmation"
+
+    # Require the recorded confirmation reservation before touching later targets.
     if confirmation:
         bound = require_bound_exposure(
             req["run_directory"], req["exposure_id"], req["freeze_hash"]
@@ -177,6 +186,8 @@ def fit_history_cell(req):
     cols = list(
         dict.fromkeys(["STATION", "DATE", "target_date", "target_tmax", *features])
     )
+
+    # Load only this training-start and evaluation window.
     frame = pd.read_parquet(
         req["table"],
         columns=cols,
@@ -189,6 +200,8 @@ def fit_history_cell(req):
         np.isinf(frame[c].to_numpy()).any() for c in features
     ):
         raise WorkflowError("History target/predictor validation failed")
+
+    # Freeze chronological training and scoring masks before learning transformations.
     train, val = fold_masks(frame, fold)
     scored = (
         frame.loc[val].sort_values(["STATION", "target_date"]).reset_index(drop=True)
@@ -216,6 +229,8 @@ def fit_history_cell(req):
     transform_seconds = model_seconds = fit_seconds = 0.0
     model = None
     transform = None
+
+    # Persistence uses current TMAX without fitting a representation or model.
     if representation == "persistence":
         start = time.monotonic()
         prediction = scored.TMAX.to_numpy(dtype="float64")
@@ -231,6 +246,8 @@ def fit_history_cell(req):
         y = frame.loc[train, "target_tmax"].to_numpy(dtype="float32", copy=True)
         del frame, train, val
         start = time.monotonic()
+
+        # Fit a fresh representation using training rows only.
         transform = RepresentationTransform(representation).fit(x, features)
         names = transform.output_names_
         transformed = np.empty((len(x), len(names)), dtype="float32")
@@ -262,6 +279,8 @@ def fit_history_cell(req):
                 )
             )
         predict_seconds = time.monotonic() - start
+
+    # Score all representations against the same ordered station/date keys.
     metrics, station, seasons = prediction_metrics(scored, prediction, keys)
     metrics.update(
         candidate_id=req["candidate_id"],
@@ -302,6 +321,7 @@ def fit_history_cell(req):
 
 
 def accepted_cell(root, experiment_id, cell):
+    # Verify a completed history cell before treating it as reusable.
     parent = (
         Path(root) / "cells" / cell["candidate_id"] / cell["fold"]["id"] / "attempts"
     )
@@ -360,6 +380,7 @@ def accepted_cell(root, experiment_id, cell):
 
 
 def execute_cell(root, experiment_id, cfg, table, cell, extra=None):
+    # Run or resume one history cell with immutable attempt records.
     accepted, _ = accepted_cell(root, experiment_id, cell)
     if accepted:
         return accepted
@@ -455,6 +476,7 @@ def execute_cell(root, experiment_id, cfg, table, cell, extra=None):
 
 
 def collect_cells(root, experiment_id, cfg):
+    # Collect verified history cells and preserve incomplete attempt states.
     cells = []
     states = []
     for cell in matrix(cfg):
@@ -466,6 +488,7 @@ def collect_cells(root, experiment_id, cfg):
 
 
 def pilot_projection(cells, populations, cfg):
+    # Project full runtime from the measured pilot cells and contingency.
     measured = {
         (c["metrics"]["representation"], c["metrics"]["fold_id"]): c for c in cells
     }
@@ -528,6 +551,7 @@ def pilot_projection(cells, populations, cfg):
 def summarize(root, experiment_id, cfg, reports_root, reporter=None):
     from .experiments import aggregate_metrics
 
+    # Compare completed history candidates using their common validation keys.
     cells, states = collect_cells(root, experiment_id, cfg)
     baseline = {
         c["metrics"]["fold_id"]: c["metrics"]
@@ -623,6 +647,7 @@ def contextual_metrics(frame, station_universe=None):
     from .experiments import aggregate_metrics, error_sums
     from .experiments import prediction_metrics
 
+    # Recompute paired metrics on the requested saved-prediction subset.
     if frame.duplicated(["STATION", "target_date"]).any():
         raise WorkflowError("Context contains duplicate scored keys")
     frame = frame.sort_values(["STATION", "target_date"]).reset_index(drop=True)
@@ -676,6 +701,7 @@ def contextual_metrics(frame, station_universe=None):
 def confirmation_contexts(cells, population, paths):
     import pandas as pd
 
+    # Build confirmation summaries without another estimator fit.
     coverage = pd.read_parquet(
         Path(paths["feature_audit"]).parent / "station_year_coverage.parquet"
     )
@@ -700,6 +726,7 @@ def confirmation_contexts(cells, population, paths):
 def timing_subset(clocks, fold_counts, availability_established=False):
     import re
 
+    # Check whether the documented timing subset meets the fixed coverage policy.
     def valid(token):
         return isinstance(token, str) and bool(
             re.fullmatch(r"(?:[01][0-9]|2[0-3])[0-5][0-9]|2400", token)
@@ -757,6 +784,8 @@ def timing_context(cells, cfg, paths, root):
 
     audit = read_json(bound["feature_audit"])
     timing = audit["timing"]
+
+    # Require documented availability rather than inferring it from clock tokens.
     assessment_path = sidecar("reporting_availability.json")
     assessment = (
         read_json(assessment_path)
@@ -796,6 +825,8 @@ def timing_context(cells, cfg, paths, root):
             raise WorkflowError(
                 "Incomplete station-year reporting/availability evidence"
             )
+
+    # Require unique station/year availability records.
     proof_keys = pd.DataFrame(proof, columns=["STATION", "year"]).drop_duplicates()
     if len(proof_keys) != len(proof):
         raise WorkflowError("Ambiguous duplicate availability station-years")
@@ -813,6 +844,7 @@ def timing_context(cells, cfg, paths, root):
             re.fullmatch(r"(?:[01][0-9]|2[0-3])[0-5][0-9]|2400", token)
         )
 
+    # Restrict timing sensitivity to proven availability and agreeing daily clocks.
     qualified = clocks.iloc[:0][["STATION", "DATE"]].assign(
         clock=pd.Series(dtype="str")
     )
@@ -830,6 +862,8 @@ def timing_context(cells, cfg, paths, root):
             )[["STATION", "DATE", "TMIN_time_token"]]
             .rename(columns={"TMIN_time_token": "clock"})
         )
+
+    # Measure subset coverage using the already-saved tuning predictions.
     counts = []
     restricted = {}
     for cell in cells:
@@ -892,6 +926,8 @@ def timing_context(cells, cfg, paths, root):
         if result["sensitivity_metrics"]
         else "pending_primary_predictions" if result["feasible"] else "not_feasible"
     )
+
+    # Describe timing coverage across years without changing predictors.
     years_path = sidecar("observation_time_station_year.parquet")
     temporal = []
     if years_path:
@@ -972,12 +1008,15 @@ def context_reports(root, experiment_id, cfg, paths, reports_root):
     import pandas as pd
     from .history_splits import history_paths
 
+    # Publish timing, station-coverage, and seasonal context from saved evidence.
     cells, _ = collect_cells(root, experiment_id, cfg)
     groups = {}
     for c in cells:
         groups.setdefault(c["metrics"]["candidate_id"], []).append(c)
     # Audit sidecars were copied into the immutable history attempt and bound by its manifest.
     directory = paths["feature_audit"].parent
+
+    # Describe station coverage alongside saved candidate performance.
     coverage = pd.read_parquet(directory / "station_year_coverage.parquet")
     context = {}
     for cid, group in groups.items():
@@ -1045,6 +1084,8 @@ def context_reports(root, experiment_id, cfg, paths, reports_root):
     audit = read_json(paths["feature_audit"])
     timing = audit["timing"]
     out = Path(reports_root) / experiment_id
+
+    # Report whether the fixed timing-sensitivity policy is actually feasible.
     feasibility = timing_context(cells, cfg, paths, root)
     atomic_json(
         out / "context.json",
@@ -1103,12 +1144,14 @@ def context_reports(root, experiment_id, cfg, paths, reports_root):
 def utc_now():
     from datetime import datetime, timezone
 
+    # Timestamp durable exposure records in UTC.
     return datetime.now(timezone.utc).isoformat()
 
 
 def read_exposures(root):
     import json
 
+    # Verify the sequence and hashes of confirmation exposure events.
     path = Path(root) / "exposures.jsonl"
     if not path.exists():
         return []
@@ -1137,6 +1180,7 @@ def read_exposures(root):
 def _write_exposure(root, event):
     import os
 
+    # Append one hash-linked confirmation exposure event.
     events = read_exposures(root)
     value = {
         **event,
@@ -1165,6 +1209,7 @@ def _write_exposure(root, event):
 def reserve_exposure(root, freeze, revision_reason=None):
     import uuid
 
+    # Reserve confirmation access before reading later target observations.
     if read_json(Path(root) / "frozen_selection.json") != freeze:
         raise WorkflowError("Reservation requires the persisted immutable freeze")
     digest = hash_object(freeze)
@@ -1201,6 +1246,7 @@ def reserve_exposure(root, freeze, revision_reason=None):
 
 
 def exposure_event(root, eid):
+    # Find the latest saved event for the requested reservation token.
     events = [e for e in read_exposures(root) if e["exposure_id"] == eid]
     if not events:
         raise WorkflowError("Missing confirmation exposure reservation")
@@ -1208,6 +1254,7 @@ def exposure_event(root, eid):
 
 
 def require_reserved_exposure(root, eid, freeze_hash):
+    # Require a valid reservation before confirmation population access.
     e = exposure_event(root, eid)
     if (
         e["state"] != "reserved"
@@ -1223,6 +1270,7 @@ def require_reserved_exposure(root, eid, freeze_hash):
 
 
 def bind_exposure(root, eid, population):
+    # Bind the reservation to the exact eligible confirmation keys.
     e = exposure_event(root, eid)
     require_reserved_exposure(root, eid, e["freeze_hash"])
     if not population.get("key_sha256") or population.get("scored_rows", 0) <= 0:
@@ -1252,6 +1300,7 @@ def bind_exposure(root, eid, population):
 
 
 def require_bound_exposure(root, eid, freeze_hash):
+    # Require the declared confirmation population before scoring.
     e = exposure_event(root, eid)
     if (
         e["freeze_hash"] != freeze_hash
@@ -1266,6 +1315,7 @@ def require_bound_exposure(root, eid, freeze_hash):
 
 
 def append_exposure(root, eid, state):
+    # Validate and append the confirmation lifecycle transition.
     e = exposure_event(root, eid)
     if state not in [
         "running",
@@ -1296,6 +1346,7 @@ def append_exposure(root, eid, state):
 def freeze_selection(root, experiment_id, cfg, paths, reports_root):
     from .history_config import EXPANDED, COMPACT
 
+    # Freeze the winning historical representation before confirmation access.
     validate_manifest(Path(root) / "completion.json", experiment_id)
     summarize(root, experiment_id, cfg, reports_root)
     context_reports(root, experiment_id, cfg, paths, reports_root)
@@ -1362,6 +1413,7 @@ def freeze_selection(root, experiment_id, cfg, paths, reports_root):
 
 
 def validate_freeze(root, experiment_id):
+    # Check frozen selection bytes and their accepted input identities.
     path = Path(root) / "frozen_selection.json"
     if not path.exists():
         raise WorkflowError("Confirmation requires a persisted tuning-selected freeze")
@@ -1376,12 +1428,14 @@ def validate_freeze(root, experiment_id):
 
 
 def require_passed_verification(result):
+    # Require a passed independent scientific check before publication.
     if not isinstance(result, dict) or result.get("status") != "passed":
         raise WorkflowError("Independent confirmation verification did not pass")
     return result
 
 
 def validate_confirmation_exposure(root, freeze, population, eid, allow_running=False):
+    # Reconcile the confirmation score with its reservation and journal.
     events = read_exposures(root)
     part = [e for e in events if e["exposure_id"] == eid]
     digest = hash_object(freeze)
@@ -1449,6 +1503,7 @@ def validate_confirmation_exposure(root, freeze, population, eid, allow_running=
 
 
 def freeze_or_confirm(stage, root, experiment_id, cfg, paths, reports_root):
+    # Coordinate frozen selection, reserved confirmation, and recovery.
     if stage == "freeze":
         f = freeze_selection(root, experiment_id, cfg, paths, reports_root)
         return {
@@ -1467,6 +1522,8 @@ def freeze_or_confirm(stage, root, experiment_id, cfg, paths, reports_root):
     report = Path(reports_root) / experiment_id
     completed = root / "confirmation_completion.json"
     selected_marker = root / "selected_completion.json"
+
+    # Reuse accepted confirmation only after checking its frozen evidence.
     if completed.exists() and selected_marker.exists():
         validate_manifest(completed, experiment_id)
         validate_manifest(selected_marker, experiment_id)
@@ -1485,6 +1542,8 @@ def freeze_or_confirm(stage, root, experiment_id, cfg, paths, reports_root):
             "run_directory": str(root),
             "reused": True,
         }
+
+    # Review the exposure journal before reserving confirmation access.
     previous = [e for e in read_exposures(root) if e["freeze_hash"] == digest]
     already_scored = bool(previous and previous[-1]["state"] == "completed")
     if completed.exists() and not already_scored:
@@ -1496,6 +1555,8 @@ def freeze_or_confirm(stage, root, experiment_id, cfg, paths, reports_root):
         if already_scored
         else reserve_exposure(root, freeze)
     )
+
+    # Bind the reserved population before running the selected confirmation cell.
     try:
         name = "confirmation_" + freeze["training_start"][:4]
         marker = root / "confirmation_population_completion.json"
@@ -1664,6 +1725,7 @@ def freeze_or_confirm(stage, root, experiment_id, cfg, paths, reports_root):
 def compare_saved_metrics(actual, expected, label):
     import numpy as np
 
+    # Recompute error totals and compare them with stored metrics.
     keys = [
         "n",
         "sum_abs_error",
@@ -1751,6 +1813,8 @@ def verify_saved_evidence(
             confirmation.append(cell)
     checks = []
     pooled = {}
+
+    # Recompute each saved cell's keys, preprocessing checks, and metrics.
     for cell in [*cells, *confirmation]:
         m = cell["metrics"]
         p = Path(cell["attempt"])
@@ -1869,6 +1933,8 @@ def verify_saved_evidence(
                 "resource_gate": "passed",
             }
         )
+
+    # Reconcile pooled comparisons with the published ablation report.
     ablation = read_json(Path(reports_root) / experiment_id / "ablation.json")
     for row in ablation["candidates"]:
         if row["candidate_id"] in pooled:
@@ -1878,6 +1944,8 @@ def verify_saved_evidence(
                     recomputed[k], row["metrics"][k], rtol=1e-12, atol=1e-10
                 ):
                     raise WorkflowError("Pooled metric mismatch")
+
+    # Verify reservation order and population binding for confirmation access.
     events = read_exposures(root)
     if confirmation:
         freeze = validate_freeze(root, experiment_id)
@@ -2029,6 +2097,7 @@ def saved_timing_sensitivity(cells, restricted_keys, feasibility):
 
 
 def history_runtime_provenance(manifest, cfg, current, stage):
+    # Record the implementation and configuration used by the history runner.
     if manifest.get("source_sha256") != cfg["parent_source_sha256"] or manifest.get(
         "config_sha256"
     ) != hash_object(cfg):

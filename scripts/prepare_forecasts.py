@@ -9,6 +9,7 @@ import signal
 import sys
 import uuid
 
+# Set thread limits before importing numerical libraries.
 for name, value in {
     "OMP_NUM_THREADS": "4",
     "OPENBLAS_NUM_THREADS": "1",
@@ -38,9 +39,12 @@ def worker(request_path):
     from forecasting.data import prepare_data
     from forecasting.experiments import persistence_report
 
+    # Prepare observations and compute persistence inside the supervised worker.
     req = read_json(request_path)
     cfg = req["config"]
     out = Path(req["attempt"])
+
+    # Clean and audit the source before calculating the reference forecast.
     audit = prepare_data(Path(req["source"]), out, cfg, audit_only=req["audit_only"])
     if not req["audit_only"]:
         atomic_json(
@@ -56,6 +60,7 @@ def prepare(
     audit_only=False,
     resume=False,
 ):
+    # Bind the source snapshot and publish only a completed preparation attempt.
     cfg = load_config(config_path)
     os.environ.update(thread_env(cfg["resources"]))
     source = Path(source).resolve()
@@ -63,8 +68,12 @@ def prepare(
     sha = file_hash(source)
     if sha != cfg["source"]["expected_sha256"]:
         raise WorkflowError("Source checksum does not match configuration")
+
+    # Bind output reuse to the source, configuration, code, and environment.
     identity = identity_for(cfg, sha)
     name = "audit_manifest.json" if audit_only else "preparation_manifest.json"
+
+    # Hold one preparation lock while inspecting or publishing attempts.
     with run_lock(output.parent / ("." + output.name + ".lock")):
         if output.exists() and any(output.iterdir()):
             if not resume:
@@ -110,6 +119,8 @@ def prepare(
                     saved.parent.mkdir(parents=True, exist_ok=True)
                     os.replace(partial, saved)
         output.mkdir(parents=True, exist_ok=True)
+
+        # Give every new worker a separate immutable attempt directory.
         attempt = output / "attempts" / uuid.uuid4().hex
         attempt.mkdir(parents=True)
         request = {
@@ -154,6 +165,8 @@ def prepare(
                 raise WorkflowError(
                     "Code, configuration context, or environment changed during preparation"
                 )
+
+            # Move completed files only after source and implementation checks pass.
             for rel in planned:
                 p = attempt / rel
                 if p.is_file() and p.name not in ["request.json", "failure.json"]:
@@ -204,6 +217,7 @@ def prepare(
 
 
 def main():
+    # Parse preparation options and report consistent CLI failure codes.
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, nargs="?")
     parser.add_argument("--output", type=Path, default=Path("forecasting"))

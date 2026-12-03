@@ -10,6 +10,7 @@ from scripts.forecasting.final_packaging import package_artifacts
 
 
 def main():
+    # Parse packaging options and copy only accepted handoff artifacts.
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ["run", "report", "proposal", "output"]:
         parser.add_argument("--" + name, type=Path, required=True)

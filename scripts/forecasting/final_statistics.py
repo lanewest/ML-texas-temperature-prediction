@@ -8,6 +8,7 @@ from .artifacts import WorkflowError, key_hash
 
 
 def training_statistics(frame, cfg):
+    # Derive extreme thresholds and representative stations from training only.
     split = cfg["split"]
     rule = cfg["representatives"]
     extreme = cfg["extremes"]
@@ -35,6 +36,8 @@ def training_statistics(frame, cfg):
         zip(ordered.STATION.astype(str), ordered.target_date.dt.strftime("%Y-%m-%d"))
     )
     values = frame.target_tmax.to_numpy(dtype="float64")
+
+    # Learn pooled extreme thresholds before the final test is accessed.
     q05, q95 = np.quantile(values, extreme["quantiles"], method=extreme["method"])
     thresholds = {
         "q05_c": float(q05),
@@ -49,6 +52,8 @@ def training_statistics(frame, cfg):
         "declared_training_target_end": split["training_target_end"],
         "units": "degrees Celsius",
     }
+
+    # Choose representative stations by training coverage and location only.
     coordinates = frame.groupby("STATION", sort=True)[
         ["LATITUDE", "LONGITUDE"]
     ].median()
@@ -72,6 +77,8 @@ def training_statistics(frame, cfg):
     coordinates["coverage_fraction"] = coordinates.recent_training_rows / denominator
     selected = []
     lat = lon = None
+
+    # Rank coverage deterministically within geographic quadrants.
     if len(coordinates):
         lat = float(coordinates.LATITUDE.median())
         lon = float(coordinates.LONGITUDE.median())
@@ -121,6 +128,7 @@ METHODS = ["selected", "persistence"]
 def group_metrics(frame):
     from .experiments import error_sums, aggregate_metrics
 
+    # Calculate paired model and persistence errors for one observed or absent group.
     n = len(frame)
     digest = key_hash(
         zip(frame.STATION.astype(str), frame.target_date.dt.strftime("%Y-%m-%d"))
@@ -156,6 +164,7 @@ def group_metrics(frame):
 
 
 def paired_summary(frame, cfg, station_universe=None, thresholds=None):
+    # Validate saved paired predictions before grouping errors by date and station.
     required = [
         "STATION",
         "DATE",
@@ -193,6 +202,8 @@ def paired_summary(frame, cfg, station_universe=None, thresholds=None):
         frame.persistence_prediction.to_numpy(dtype="float64"),
     ):
         raise WorkflowError("Persistence is not current TMAX", 5, "metric_validation")
+
+    # Require each saved signed error to equal prediction minus observation.
     for method in METHODS:
         if not np.array_equal(
             frame[method + "_signed_error"].to_numpy(dtype="float64"),
@@ -216,6 +227,8 @@ def paired_summary(frame, cfg, station_universe=None, thresholds=None):
             5,
             "metric_validation",
         )
+
+    # Keep observation-weighted, seasonal, yearly, and station summaries separate.
     overall = group_metrics(frame)
     years = [
         {"year": year, **group_metrics(frame.loc[frame.target_date.dt.year == year])}
@@ -255,6 +268,8 @@ def paired_summary(frame, cfg, station_universe=None, thresholds=None):
         for method in METHODS
     }
     extremes = None
+
+    # Apply training-derived tail thresholds without learning from final outcomes.
     if thresholds is not None:
         if (
             thresholds["training_rows"] < 1
@@ -292,6 +307,7 @@ def paired_summary(frame, cfg, station_universe=None, thresholds=None):
 
 
 def compare_evidence(actual, expected, label="evidence"):
+    # Compare recomputed scientific evidence with its saved representation.
     if isinstance(expected, dict):
         if not isinstance(actual, dict) or set(actual) != set(expected):
             raise WorkflowError(label + " field set differs", 5, "metric_verification")
@@ -316,6 +332,7 @@ def compare_evidence(actual, expected, label="evidence"):
 
 
 def format_scientific_value(value, kind, reporting_policy):
+    # Apply the declared display precision while preserving raw evidence.
     if value is None:
         return "N/A"
     if type(value) not in (int, float) or not math.isfinite(value):
@@ -350,6 +367,7 @@ def format_scientific_value(value, kind, reporting_policy):
 
 
 def quantile_interval(values, policy):
+    # Calculate the configured percentile interval from finite bootstrap samples.
     q = policy["quantile_probabilities"]
     if q != [0.025, 0.975] or policy["quantile_method"] != "linear":
         raise WorkflowError(
@@ -364,10 +382,13 @@ def quantile_interval(values, policy):
 
 
 def diagnostic_cases(frame, cfg, representatives, features=None, feature_frame=None):
+    # Select the declared representative series and largest saved model errors.
     features = features or []
     rule = cfg["representatives"]
     calendar = pd.date_range(rule["display_start"], rule["display_end"])
     series = []
+
+    # Keep the preselected stations and fixed display calendar, including gaps.
     for sid in representatives["stations"]:
         part = frame.loc[
             (frame.STATION.astype(str) == sid)
@@ -403,6 +424,8 @@ def diagnostic_cases(frame, cfg, representatives, features=None, feature_frame=N
                 "selection_basis": "pretest coverage/geographic rule; no outcome-driven replacement",
             }
         )
+
+    # Rank the largest saved model errors using the fixed diagnostic rule.
     worst = (
         frame.assign(
             selected_absolute_error=np.abs(
@@ -468,6 +491,7 @@ def diagnostic_cases(frame, cfg, representatives, features=None, feature_frame=N
 
 
 def daily_sufficient_statistics(frame, cfg):
+    # Pool both methods by calendar day for paired block resampling.
     for name in ["target_tmax", "selected_prediction", "persistence_prediction"]:
         if not np.isfinite(frame[name]).all():
             raise WorkflowError("Invalid daily error data", 5, "bootstrap_statistics")
@@ -502,6 +526,7 @@ def daily_sufficient_statistics(frame, cfg):
 
 
 def draw_calendar_indices(rng, n, block_days):
+    # Draw complete calendar blocks so stations and methods stay paired.
     if type(n) is not int or type(block_days) is not int or not 1 <= block_days <= n:
         raise WorkflowError("Invalid calendar block dimensions", 2, "bootstrap_policy")
     starts = rng.integers(
@@ -511,6 +536,7 @@ def draw_calendar_indices(rng, n, block_days):
 
 
 def bootstrap_estimate(daily, indices):
+    # Convert resampled daily totals into paired error and skill estimates.
     counts = daily["n"].to_numpy(dtype="int64")
     n = int(counts[indices].sum())
     if not n:
@@ -550,6 +576,7 @@ def bootstrap_statistics(
     from .artifacts import hash_object, read_json, atomic_json
     from .final_config import validate_final_config
 
+    # Resample saved daily statistics using the fixed generator and block policy.
     validate_final_config(cfg)
     policy = cfg["bootstrap"]
     clock = clock or time.monotonic
@@ -563,6 +590,8 @@ def bootstrap_statistics(
     identity = hash_object(
         {"policy": policy, "daily": records, "input_identity": input_identity}
     )
+
+    # Use the declared seeded generator so checkpoint replay is reproducible.
     rng = np.random.Generator(np.random.PCG64(policy["seed"]))
     estimands = policy["estimands"]
     state = {
@@ -574,6 +603,8 @@ def bootstrap_statistics(
         "profile": None,
         "elapsed_seconds": 0.0,
     }
+
+    # Restore generator state and accepted samples before drawing more blocks.
     if checkpoint is not None and Path(checkpoint).exists():
         state = read_json(checkpoint)
         if state["identity"] != identity:
@@ -598,6 +629,8 @@ def bootstrap_statistics(
             "reason": "Measured bootstrap projection exceeds the declared budget.",
             "additional_fits": 0,
         }
+
+    # Resample whole calendar blocks, keeping methods and stations paired.
     for replicate in range(state["next_replicate"], policy["replicates"]):
         indices = draw_calendar_indices(rng, len(daily), policy["block_days"])
         values = bootstrap_estimate(daily, indices)
@@ -650,6 +683,8 @@ def bootstrap_statistics(
                 "status": "partial",
                 "completed_replicates": state["next_replicate"],
             }
+
+    # Convert completed bootstrap samples into the declared percentile intervals.
     intervals = {}
     valid = {}
     for name in estimands:

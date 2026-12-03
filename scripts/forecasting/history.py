@@ -5,6 +5,7 @@ from .artifacts import validate_manifest, read_json, WorkflowError, file_hash
 
 
 def resolve_parent(manifest_path, reference_run, cfg):
+    # Bind history construction to the accepted preparation and baseline evidence.
     manifest_path = Path(manifest_path).resolve()
     root = manifest_path.parent
     m = validate_manifest(manifest_path)
@@ -19,6 +20,8 @@ def resolve_parent(manifest_path, reference_run, cfg):
     ]
     if not set(names) <= set(m["artifacts"]):
         raise WorkflowError("Parent missing required history/audit artifacts")
+
+    # Require a completed baseline whose prepared input matches this source.
     validate_manifest(reference / "completion.json")
     e = read_json(reference / "experiment.json")
     validate_manifest(reference / "population/completion.json", e["identity"])
@@ -48,6 +51,7 @@ def history_features(frame):
     from .data import station_features
     from .history_config import EXPANDED
 
+    # Build longer temperature history using calendar dates within one station.
     frame = frame.copy()
     frame["DATE"] = pd.to_datetime(frame.DATE)
     if frame.STATION.nunique() != 1 or frame.DATE.duplicated().any():
@@ -57,17 +61,23 @@ def history_features(frame):
     frame = frame.sort_values("DATE").reset_index(drop=True)
     for t in ["TMIN", "TMAX", "LATITUDE", "LONGITUDE", "ELEVATION"]:
         frame[t] = frame[t].astype("float32")
+
+    # Reuse compact features so the expanded representation preserves their values.
     base = station_features(frame.to_dict("records")).set_index("DATE")
     source = frame.set_index("DATE")
     dates = base.index
     values = {}
     for t in ["TMIN", "TMAX"]:
         values[t] = source[t].reindex(dates).to_numpy()
+
+    # Resolve every lag by its exact date within this station.
     for lag in range(1, 31):
         for t in ["TMIN", "TMAX"]:
             values[f"{t.lower()}_lag_{lag}d"] = (
                 source[t].reindex(dates - pd.Timedelta(days=lag)).to_numpy()
             )
+
+    # Compute backward-looking calendar windows with the declared minimum coverage.
     for w, min_count in [(7, 6), (14, 12), (30, 24)]:
         for t in ["TMIN", "TMAX"]:
             roll = source[t].rolling(f"{w}D", min_periods=min_count)
@@ -84,11 +94,17 @@ def history_features(frame):
                 .reindex(dates)
                 .to_numpy()
             )
+
+    # Describe within-day range and one-day changes separately from rolling history.
     values["temperature_range"] = values["TMAX"] - values["TMIN"]
     for t in ["tmin", "tmax"]:
         values[f"{t}_change_1d"] = values[t.upper()] - values[f"{t}_lag_1d"]
+
+    # Pass through known season and location features without learning summaries.
     for t in ["season_sin", "season_cos", "LATITUDE", "LONGITUDE", "ELEVATION"]:
         values[t] = base[t].to_numpy()
+
+    # Write predictors in the declared schema order using float32 storage.
     result = pd.DataFrame({c: np.asarray(values[c], dtype="float32") for c in EXPANDED})
     result.insert(0, "target_tmax", base.target_tmax.to_numpy())
     result.insert(0, "target_date", base.target_date.to_numpy())
@@ -111,6 +127,7 @@ def build_history(parent_manifest, reference_run, cfg, output):
     from .history_config import EXPANDED, COMPACT, TEMPERATURE, COVERAGE, CONTEXT
     from .artifacts import atomic_json
 
+    # Write station-wise history features and preserve the parent audit sidecars.
     inputs = resolve_parent(parent_manifest, reference_run, cfg)
     out = Path(output)
     out.mkdir(parents=True, exist_ok=True)
@@ -119,6 +136,8 @@ def build_history(parent_manifest, reference_run, cfg, output):
     stations = (
         pq.read_table(observations, columns=["STATION"]).column(0).unique().to_pylist()
     )
+
+    # Stream one station at a time to bound feature-construction memory.
     writer = Writer(out / "history_examples.parquet")
     rows = 0
     missing = {c: 0 for c in EXPANDED}
@@ -147,6 +166,8 @@ def build_history(parent_manifest, reference_run, cfg, output):
                 .sort_values("DATE")
                 .reset_index(drop=True)
             )
+
+            # Require expanded history to preserve the parent compact values exactly.
             pd.testing.assert_frame_equal(
                 got[["STATION", "DATE", "target_date", "target_tmax", *COMPACT]],
                 expected,
@@ -165,6 +186,8 @@ def build_history(parent_manifest, reference_run, cfg, output):
                 )
     finally:
         writer.close()
+
+    # Reconcile output target counts before publishing feature metadata.
     if rows != inputs["audit"]["forecast_examples"]:
         raise WorkflowError("History target count differs from parent")
     shutil.copyfile(
@@ -195,6 +218,8 @@ def build_history(parent_manifest, reference_run, cfg, output):
             "timing": inputs["audit"]["timing"],
         },
     )
+
+    # Copy descriptive coverage and timing evidence from the accepted parent.
     for name in [
         "station_year_coverage.parquet",
         "observation_time_station_year.parquet",

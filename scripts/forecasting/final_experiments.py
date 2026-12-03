@@ -18,6 +18,7 @@ from .final_config import worker_resources
 
 
 def validate_checkpoint(path, identity=None, required=()):
+    # Require both artifact integrity and passed scientific verification.
     path = Path(path)
     m = validate_manifest(path, identity)
     verification = path.stem + "_verification.json"
@@ -34,6 +35,7 @@ def validate_checkpoint(path, identity=None, required=()):
 
 
 def publish_checkpoint(directory, name, identity, files, checks):
+    # Publish a completion marker only for verified scientific evidence.
     directory = Path(directory)
     if checks.get("status") != "passed":
         raise WorkflowError(
@@ -52,6 +54,7 @@ def publish_checkpoint(directory, name, identity, files, checks):
 
 
 def supervised_worker(command, cfg, attempt, stage):
+    # Run an owned worker and retain resource evidence if it fails.
     attempt = Path(attempt)
     try:
         code, stdout, resource = supervise(
@@ -75,16 +78,19 @@ def supervised_worker(command, cfg, attempt, stage):
 def utc_now():
     import datetime
 
+    # Use an explicit UTC timestamp for durable workflow records.
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
 
 
 def lineage_directory(output, cfg):
+    # Locate exposure history shared by this accepted model selection.
     return (
         Path(output).resolve() / "lineage" / cfg["accepted_selection"]["experiment_id"]
     )
 
 
 def require_passed(result):
+    # Reject missing, partial, or failed independent verification.
     if not isinstance(result, dict) or result.get("status") != "passed":
         raise WorkflowError(
             "Independent scientific verification did not pass", 5, "verification_failed"
@@ -95,6 +101,7 @@ def require_passed(result):
 def load_frozen(root):
     from .final_inputs import scientific_identity
 
+    # Validate the accepted inputs against the frozen scientific identity.
     root = Path(root)
     m = validate_checkpoint(
         root / "freeze_completion.json",
@@ -118,6 +125,7 @@ def load_frozen(root):
 def require_scientific_runtime(freeze):
     from .final_inputs import scientific_provenance
 
+    # Prevent accepted fits from being treated as runs of changed code.
     if scientific_provenance(freeze["config"]) != freeze["scientific_provenance"]:
         raise WorkflowError(
             "Scientific runtime differs; accepted fits are not executions of changed code",
@@ -130,6 +138,7 @@ def freeze_experiment(bundle, cfg, output, migration_reason=None):
     from .final_inputs import scientific_provenance, scientific_identity
     from .final_config import scientific_policy
 
+    # Fix model choices and input identities before final-test access.
     output = Path(output).resolve()
     provenance = scientific_provenance(cfg)
     sid = scientific_identity(bundle, cfg, provenance)
@@ -138,6 +147,8 @@ def freeze_experiment(bundle, cfg, output, migration_reason=None):
     lineage.mkdir(parents=True, exist_ok=True)
     index_path = lineage / "index.json"
     index = read_json(index_path) if index_path.exists() else None
+
+    # Block a second primary experiment once this selection has final exposure.
     if index and index["primary_scientific_id"] != sid:
         if read_exposures(lineage):
             raise WorkflowError(
@@ -158,6 +169,8 @@ def freeze_experiment(bundle, cfg, output, migration_reason=None):
                 "migration_required",
             )
     root.mkdir(parents=True, exist_ok=True)
+
+    # Reuse a freeze only when the accepted input identity still matches.
     if (root / "freeze_completion.json").exists():
         freeze, accepted = load_frozen(root)
         if accepted["identity"] != bundle["identity"]:
@@ -220,6 +233,7 @@ def freeze_experiment(bundle, cfg, output, migration_reason=None):
 
 
 def execution_paths(root, bundle):
+    # Resolve current input locations and recheck their saved checksums.
     paths = read_json(Path(root) / "input_paths.json")
     for role, content_role in [
         ("source", "source"),
@@ -239,18 +253,21 @@ def execution_paths(root, bundle):
 
 
 def stage_identity(freeze, kind, stage):
+    # Derive a stage-specific identity from the frozen experiment.
     return hash_object(
         {"scientific_id": freeze["scientific_id"], "kind": kind, "stage": stage}
     )
 
 
 def namespace(root, kind):
+    # Keep the primary run and its reproducibility replay in separate directories.
     if kind not in ["primary", "reproducibility_replay"]:
         raise WorkflowError("Unknown execution kind", 2, "invalid_kind")
     return Path(root) if kind == "primary" else Path(root) / "replay"
 
 
 def worker_context(req, stage, saved_only=False):
+    # Load only the manifest-bound data and settings required by this worker.
     root = Path(req["run"]).resolve()
     freeze, bundle = load_frozen(root)
     if not saved_only:
@@ -307,6 +324,7 @@ def fit_worker(req):
     from .final_splits import read_training, population_record, source_accounting
     from .final_statistics import training_statistics
 
+    # Fit the frozen model on eligible pretest observations only.
     worker_start = time.monotonic()
     root, freeze, bundle, paths, out = worker_context(req, "refit")
     cfg = freeze["config"]
@@ -314,6 +332,8 @@ def fit_worker(req):
     features = settings["features"]
     batch_size = cfg["resources"]["batch_rows"]
     loading_start = time.monotonic()
+
+    # Derive population checks and thresholds before creating the feature matrix.
     meta = read_training(paths["table"], cfg)
     pop = population_record(meta, cfg, training=True)
     pop["exclusions"] = source_accounting(
@@ -324,6 +344,8 @@ def fit_worker(req):
     n = len(meta)
     del meta
     gc.collect()
+
+    # Use an owned memory-mapped feature array to limit resident memory.
     scratch = out / "training_features.npy"
     x = np.lib.format.open_memmap(
         scratch, mode="w+", dtype="float32", shape=(n, len(features))
@@ -331,6 +353,8 @@ def fit_worker(req):
     y = np.empty(n, dtype="float32")
     offset = 0
     split = cfg["split"]
+
+    # Filter feature batches to the declared pretest target dates.
     predicate = (ds.field("target_date") >= pd.Timestamp(split["training_start"])) & (
         ds.field("target_date") <= pd.Timestamp(split["training_target_end"])
     )
@@ -339,6 +363,8 @@ def fit_worker(req):
         scanner = ds.dataset(paths["table"], format="parquet").scanner(
             columns=columns, filter=predicate, batch_size=batch_size, use_threads=False
         )
+
+        # Load eligible training batches in their recorded order.
         for batch in scanner.to_batches():
             frame = batch.to_pandas()
             frame = frame.loc[np.isfinite(frame.TMAX)].reset_index(drop=True)
@@ -384,6 +410,8 @@ def fit_worker(req):
             {"parameters": params, "recorded_before_fit": True},
         )
         start = time.monotonic()
+
+        # Fit the frozen estimator without tuning against final-test observations.
         model.fit(x, y)
         model_seconds = time.monotonic() - start
         probe_rows = min(batch_size, n)
@@ -406,6 +434,8 @@ def fit_worker(req):
             ]["packages"],
             "training_key_sha256": pop["key_sha256"],
         }
+
+        # Persist the fitted transform and estimator for a separate scoring stage.
         joblib.dump(fitted, out / "pipeline.joblib", compress=3)
         atomic_json(out / "training_population.json", pop)
         atomic_json(out / "training_thresholds.json", statistics["thresholds"])
@@ -456,6 +486,7 @@ def fit_worker(req):
 
 
 def resource_checks(resource, cfg, stage):
+    # Verify saved measurements against the declared execution limits.
     limits = worker_resources(cfg, stage)
     if (
         resource.get("termination_reason") is not None
@@ -506,6 +537,7 @@ def verify_fit(root, attempt, kind, inspect_model=True):
     from .final_splits import read_training, population_record, source_accounting
     from .final_statistics import training_statistics
 
+    # Independently check the completed fit and its training-only metadata.
     root = Path(root)
     attempt = Path(attempt)
     freeze, bundle = load_frozen(root)
@@ -595,6 +627,7 @@ def verify_fit(root, attempt, kind, inspect_model=True):
 
 
 def accepted_attempt(base, stage, identity, required):
+    # Return an attempt only after its completion contract is verified.
     parent = Path(base) / stage / "attempts"
     accepted = None
     history = []
@@ -614,6 +647,7 @@ def accepted_attempt(base, stage, identity, required):
 
 
 def get_fit_attempt(root, kind):
+    # Find the accepted refit for the requested execution namespace.
     root = Path(root)
     freeze, _ = load_frozen(root)
     base = namespace(root, kind)
@@ -634,6 +668,7 @@ def get_fit_attempt(root, kind):
 def execute_refit(root, kind="primary"):
     import sys
 
+    # Reuse a verified refit or create a new owned attempt with failure evidence.
     root = Path(root)
     freeze, bundle = load_frozen(root)
     cfg = freeze["config"]
@@ -641,8 +676,12 @@ def execute_refit(root, kind="primary"):
     base = namespace(root, kind)
     base.mkdir(parents=True, exist_ok=True)
     identity = stage_identity(freeze, kind, "refit")
+
+    # Reuse only a fully verified attempt with the expected stage identity.
     accepted, history = accepted_attempt(base, "refit", identity, FIT_FILES)
     reused = accepted is not None
+
+    # Create a fresh attempt rather than overwriting failed or interrupted work.
     if accepted is None:
         parent = base / "refit/attempts"
         parent.mkdir(parents=True, exist_ok=True)
@@ -719,6 +758,8 @@ def execute_refit(root, kind="primary"):
             raise
     else:
         checks = verify_fit(root, accepted, kind)
+
+    # Publish refit acceptance only after independent scientific verification.
     if not (base / "fit_completion.json").exists():
         atomic_json(
             base / "fit_reference.json",
@@ -752,6 +793,7 @@ def execute_refit(root, kind="primary"):
 def read_exposures(lineage):
     import json
 
+    # Validate the append-only final-test exposure chain.
     path = Path(lineage) / "exposures.jsonl"
     if not path.exists():
         return []
@@ -760,6 +802,8 @@ def read_exposures(lineage):
     last = {}
     bindings = {}
     try:
+
+        # Verify every event's sequence, previous hash, and state transition.
         for line in path.read_text().splitlines():
             event = json.loads(line)
             digest = event.pop("event_sha256")
@@ -844,6 +888,7 @@ def _write_exposure(lineage, event):
     import os
     from .artifacts import canonical
 
+    # Append an exposure event linked to the preceding event's hash.
     lineage = Path(lineage)
     lineage.mkdir(parents=True, exist_ok=True)
     events = read_exposures(lineage)
@@ -871,6 +916,7 @@ def _write_exposure(lineage, event):
 
 
 def exposure_event(lineage, eid):
+    # Find the latest event for the requested exposure reservation.
     events = [e for e in read_exposures(lineage) if e["exposure_id"] == eid]
     if not events:
         raise WorkflowError(
@@ -880,6 +926,7 @@ def exposure_event(lineage, eid):
 
 
 def require_exposure(lineage, eid, freeze_hash, states):
+    # Require an existing reservation with the expected identity and state.
     e = exposure_event(lineage, eid)
     if e["freeze_hash"] != freeze_hash or e["state"] not in states:
         raise WorkflowError(
@@ -905,6 +952,7 @@ def require_exposure(lineage, eid, freeze_hash, states):
 def reserve_exposure(lineage, freeze, fit_hash, kind, primary_exposure_id=None):
     import uuid
 
+    # Reserve final-test access before reading any evaluation population.
     if kind not in ["primary", "reproducibility_replay"]:
         raise WorkflowError("Invalid exposure kind", 2, "invalid_kind")
     events = read_exposures(lineage)
@@ -979,6 +1027,7 @@ def reserve_exposure(lineage, freeze, fit_hash, kind, primary_exposure_id=None):
 
 
 def bind_exposure(lineage, eid, population):
+    # Bind a reservation to the exact frozen evaluation keys.
     event = exposure_event(lineage, eid)
     require_exposure(lineage, eid, event["freeze_hash"], ["reserved"])
     if (
@@ -1009,6 +1058,7 @@ def bind_exposure(lineage, eid, population):
 
 
 def append_exposure(lineage, eid, state, verification=None):
+    # Record a validated transition in the exposure lifecycle.
     event = exposure_event(lineage, eid)
     if state == "running":
         require_exposure(lineage, eid, event["freeze_hash"], ["population_bound"])
@@ -1049,6 +1099,7 @@ def score_worker(req):
     from .final_splits import read_evaluation
     from .final_statistics import paired_summary
 
+    # Predict with the accepted fitted model on the reserved final population.
     root, freeze, bundle, paths, out = worker_context(req, "score")
     cfg = freeze["config"]
     kind = req["kind"]
@@ -1088,6 +1139,8 @@ def score_worker(req):
             "Trusted pipeline schema/version mismatch", 5, "pipeline_identity"
         )
     features = fitted["features"]
+
+    # Read the reserved final population and keep its ordered keys fixed.
     frame = read_evaluation(
         paths["table"], cfg, lineage, req["exposure_id"], digest, features
     )
@@ -1100,6 +1153,8 @@ def score_worker(req):
     batch = cfg["resources"]["batch_rows"]
     prediction = np.empty(len(frame), dtype="float64")
     start = time.monotonic()
+
+    # Score in bounded batches with the already-fitted pipeline.
     for lo in range(0, len(frame), batch):
         x = frame.iloc[lo : lo + batch][features].to_numpy(dtype="float32")
         if np.isinf(x).any():
@@ -1166,6 +1221,7 @@ SCORE_FILES = [
 
 
 def get_score_attempt(root, kind="primary"):
+    # Find and validate the accepted scoring attempt.
     root = Path(root)
     freeze, _ = load_frozen(root)
     base = namespace(root, kind)
@@ -1189,6 +1245,7 @@ def verify_score(root, attempt, kind, eid):
     from .final_splits import read_evaluation, source_accounting
     from .final_statistics import paired_summary, compare_evidence
 
+    # Recompute scientific checks from saved predictions without refitting.
     root = Path(root)
     attempt = Path(attempt)
     freeze, bundle = load_frozen(root)
@@ -1303,6 +1360,7 @@ def execute_score(root, kind="primary", primary_exposure_id=None):
     import sys
     from .final_splits import materialize_population
 
+    # Coordinate reserved scoring, verification, and attempt recovery.
     root = Path(root)
     freeze, bundle = load_frozen(root)
     cfg = freeze["config"]
@@ -1310,12 +1368,16 @@ def execute_score(root, kind="primary", primary_exposure_id=None):
     require_scientific_runtime(freeze)
     lineage = lineage_directory(root.parent, cfg)
     fit = get_fit_attempt(root, kind)
+
+    # Bind final scoring to the exact accepted fitted pipeline.
     fit_hash = file_hash(fit / "pipeline.joblib")
     identity = stage_identity(freeze, kind, "score")
     accepted, history = accepted_attempt(base, "score", identity, SCORE_FILES)
     if (base / "score_completion.json").exists():
         attempt = get_score_attempt(root, kind)
         eid = read_json(attempt / "score_metadata.json")["exposure_id"]
+
+        # Require a completed exposure before reusing the accepted score.
         require_exposure(lineage, eid, hash_object(freeze), ["completed"])
         require_passed(verify_score(root, attempt, kind, eid))
         return {
@@ -1324,6 +1386,8 @@ def execute_score(root, kind="primary", primary_exposure_id=None):
             "reused": True,
             "attempt_history": history,
         }
+
+    # Inspect prior exposure history before authorizing another scoring attempt.
     same = [e for e in read_exposures(lineage) if e["kind"] == kind]
     if accepted is not None:
         eid = read_json(accepted / "score_metadata.json")["exposure_id"]
@@ -1474,6 +1538,7 @@ def execute_score(root, kind="primary", primary_exposure_id=None):
 def reporter_provenance(cfg):
     from .artifacts import implementation_fingerprint, environment
 
+    # Record reporter code separately from the model's scientific identity.
     return {
         "schema_version": 1,
         "implementation_sha256": implementation_fingerprint(),
@@ -1487,6 +1552,7 @@ def bootstrap_worker(req):
     import pandas as pd
     from .final_statistics import daily_sufficient_statistics, bootstrap_statistics
 
+    # Compute paired uncertainty from accepted saved predictions only.
     root, freeze, bundle, paths, out = worker_context(req, "bootstrap", saved_only=True)
     reporter = reporter_provenance(req["config"])
     if hash_object(reporter) != req["reporter_identity"]:
@@ -1527,12 +1593,15 @@ def bootstrap_worker(req):
 def execute_bootstrap(root, cfg, report_directory, kind="primary"):
     import sys
 
+    # Run or resume an owned bootstrap stage without another model fit.
     root = Path(root)
     out = Path(report_directory)
     freeze, _ = load_frozen(root)
     score = get_score_attempt(root, kind)
     reporter = reporter_provenance(cfg)
     rid = hash_object(reporter)
+
+    # Bind uncertainty estimates to the exact accepted saved predictions.
     prediction_hash = file_hash(score / "predictions.parquet")
     identity = hash_object(
         {
@@ -1546,6 +1615,8 @@ def execute_bootstrap(root, cfg, report_directory, kind="primary"):
     accepted = None
     parent = out / "bootstrap_attempts"
     parent.mkdir(parents=True, exist_ok=True)
+
+    # Reuse a completed bootstrap attempt only when its identity matches.
     for attempt in sorted(parent.iterdir()):
         if not attempt.is_dir():
             continue
@@ -1575,6 +1646,8 @@ def execute_bootstrap(root, cfg, report_directory, kind="primary"):
                 candidate = attempt
     attempt = parent / f"{len(list(parent.iterdir()))+1:04d}"
     attempt.mkdir()
+
+    # Copy a valid partial checkpoint into the new attempt before resuming.
     if candidate is not None:
         import shutil
 
@@ -1651,6 +1724,8 @@ def execute_bootstrap(root, cfg, report_directory, kind="primary"):
         raise WorkflowError(
             "Incomplete uncertainty disposition", 5, "bootstrap_statistics"
         )
+
+    # Publish bootstrap evidence only after the declared disposition is verified.
     publish_checkpoint(
         attempt,
         "completion.json",
@@ -1680,6 +1755,7 @@ def execute_bootstrap(root, cfg, report_directory, kind="primary"):
 def source_case_features(paths, frame, cfg, features):
     import pandas as pd
 
+    # Read the historical inputs associated with saved diagnostic cases.
     worst = (
         frame.assign(abs_error=(frame.selected_prediction - frame.target_tmax).abs())
         .sort_values(
@@ -1697,6 +1773,7 @@ def source_case_features(paths, frame, cfg, features):
 
 
 def report_identity(root, cfg):
+    # Bind diagnostic output to the score and reporter identities.
     freeze, _ = load_frozen(root)
     return hash_object(
         {"scientific_id": freeze["scientific_id"], "reporter": reporter_provenance(cfg)}
@@ -1717,6 +1794,7 @@ def verify_diagnostics(root, cfg, out, kind="primary"):
     )
     from .final_inputs import descriptive_context
 
+    # Recalculate diagnostics and check them against their bound evidence.
     root = Path(root)
     out = Path(out)
     freeze, bundle = load_frozen(root)
@@ -1727,6 +1805,8 @@ def verify_diagnostics(root, cfg, out, kind="primary"):
     require_passed(verify_score(root, score, kind, eid))
     frame = pd.read_parquet(score / "predictions.parquet")
     pop = read_json(namespace(root, kind) / "population/final_population.json")
+
+    # Recompute grouped metrics from accepted predictions, not report text.
     summary = paired_summary(
         frame,
         freeze["config"],
@@ -1743,6 +1823,8 @@ def verify_diagnostics(root, cfg, out, kind="primary"):
     }
     compare_evidence(read_json(out / "context.json"), context, "context")
     compare_evidence(read_json(out / "extremes.json"), summary["extremes"], "extremes")
+
+    # Rebuild diagnostic cases from their bound historical inputs.
     raw = source_case_features(
         paths, frame, cfg, freeze["selected_settings"]["features"]
     )
@@ -1754,6 +1836,8 @@ def verify_diagnostics(root, cfg, out, kind="primary"):
         raw,
     )
     compare_evidence(read_json(out / "cases.json"), cases, "cases")
+
+    # Validate the bootstrap attempt referenced by the displayed uncertainty.
     reference = read_json(out / "bootstrap_reference.json")
     bootstrap_attempt = (out / reference["attempt"]).resolve()
     if not bootstrap_attempt.is_relative_to(out.resolve()):
@@ -1869,6 +1953,7 @@ def summarize_final(root, cfg, reports_output, kind="primary"):
     from .final_statistics import paired_summary, diagnostic_cases
     from .final_inputs import descriptive_context
 
+    # Publish descriptive evidence derived from the accepted final score.
     root = Path(root)
     freeze, bundle = load_frozen(root)
     score = get_score_attempt(root, kind)
@@ -1884,6 +1969,8 @@ def summarize_final(root, cfg, reports_output, kind="primary"):
     out = Path(reports_output).resolve() / freeze["scientific_id"]
     if kind != "primary":
         out = out / "replay"
+
+    # Separate diagnostic reporter identity from the frozen model identity.
     reporter = reporter_provenance(cfg)
     rid = report_identity(root, cfg)
     provenance = {
@@ -1927,6 +2014,8 @@ def summarize_final(root, cfg, reports_output, kind="primary"):
         }
     atomic_json(out / "reporting_provenance.json", provenance)
     paths = execution_paths(root, bundle)
+
+    # Build summaries and cases from saved predictions without fitting again.
     frame = pd.read_parquet(score / "predictions.parquet")
     pop = read_json(namespace(root, kind) / "population/final_population.json")
     summary = paired_summary(
@@ -1959,6 +2048,8 @@ def summarize_final(root, cfg, reports_output, kind="primary"):
         ("cases", cases),
     ]:
         atomic_json(out / (name + ".json"), value)
+
+    # Run paired resampling as a separately recoverable diagnostic stage.
     result, attempt = execute_bootstrap(root, cfg, out, kind)
     atomic_json(out / "bootstrap.json", result)
     atomic_json(
@@ -1968,6 +2059,8 @@ def summarize_final(root, cfg, reports_output, kind="primary"):
             "identity": read_json(attempt / "completion.json")["identity"],
         },
     )
+
+    # Recompute evidence independently before publishing diagnostic acceptance.
     checks = require_passed(verify_diagnostics(root, cfg, out, kind))
     publish_checkpoint(
         out,
@@ -2003,6 +2096,7 @@ def summarize_final(root, cfg, reports_output, kind="primary"):
 
 
 def diagnostic_reference(root, kind="primary"):
+    # Resolve the accepted diagnostic directory and verify its artifacts.
     references = read_json(Path(root) / "report_references.json")
     matches = [r for r in references if r["kind"] == kind]
     if not matches:
@@ -2035,6 +2129,7 @@ def verify_reproduction(root, cfg):
         format_scientific_value,
     )
 
+    # Compare the primary run with the single declared clean replay.
     root = Path(root)
     a = get_score_attempt(root)
     b = get_score_attempt(root, "reproducibility_replay")
@@ -2054,6 +2149,8 @@ def verify_reproduction(root, cfg):
         raise WorkflowError("Replay must use a clean independent fit")
     da = diagnostic_reference(root)
     db = diagnostic_reference(root, "reproducibility_replay")
+
+    # Check the replay against primary evidence under declared tolerances.
     checks = compare_reproduction(
         pd.read_parquet(a / "predictions.parquet"),
         pd.read_parquet(b / "predictions.parquet"),
@@ -2097,6 +2194,7 @@ def verify_reproduction(root, cfg):
 
 
 def execute_replay(root, cfg, reports_output):
+    # Run the permitted independent refit and score in its own namespace.
     root = Path(root)
     freeze, _ = load_frozen(root)
     if (root / "reproduction_completion.json").exists():
@@ -2137,6 +2235,7 @@ def execute_replay(root, cfg, reports_output):
 
 
 def verify_final(root, cfg=None):
+    # Verify the complete frozen-fit, scoring, and diagnostic chain.
     root = Path(root)
     freeze, bundle = load_frozen(root)
     cfg = cfg or freeze["config"]

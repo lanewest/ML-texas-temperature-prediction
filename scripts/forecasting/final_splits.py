@@ -19,6 +19,7 @@ METADATA = [
 
 
 def validate_rows(frame):
+    # Require unique station/day keys, usable targets, and an exact one-day horizon.
     if (
         frame.empty
         or frame.STATION.isna().any()
@@ -48,6 +49,7 @@ def validate_rows(frame):
 
 
 def read_training(table, cfg, columns=None):
+    # Read only the allowed training dates and enforce target availability.
     validate_final_config(cfg)
     split = cfg["split"]
     names = list(dict.fromkeys([*METADATA, *(columns or [])]))
@@ -60,6 +62,8 @@ def read_training(table, cfg, columns=None):
         ],
     )
     validate_rows(frame)
+
+    # Exclude missing current TMAX before fitting statistics or the model.
     eligible = np.isfinite(frame.TMAX)
     excluded = int((~eligible).sum())
     candidate = len(frame)
@@ -81,6 +85,7 @@ def read_training(table, cfg, columns=None):
 
 
 def population_record(frame, cfg, training):
+    # Describe the exact eligible station/date population and its exclusions.
     validate_rows(frame)
     split = cfg["split"]
     start = split["training_start"] if training else split["evaluation_start"]
@@ -114,6 +119,7 @@ def population_record(frame, cfg, training):
 
 
 def source_accounting(audit_path, cfg, frame, training):
+    # Reconcile modeling exclusions with the preparation audit.
     split = cfg["split"]
     start = split["training_start"] if training else split["evaluation_start"]
     end = split["first_issue_day"] if training else split["evaluation_end"]
@@ -164,6 +170,7 @@ def source_accounting(audit_path, cfg, frame, training):
 def read_evaluation(table, cfg, lineage, eid, freeze_hash, columns=None):
     from .final_experiments import require_exposure
 
+    # Require an exposure reservation before reading final-test observations.
     require_exposure(
         lineage,
         eid,
@@ -173,6 +180,8 @@ def read_evaluation(table, cfg, lineage, eid, freeze_hash, columns=None):
     validate_final_config(cfg)
     split = cfg["split"]
     names = list(dict.fromkeys([*METADATA, *(columns or [])]))
+
+    # Read final targets only after the reservation guard has passed.
     frame = pd.read_parquet(
         table,
         columns=names,
@@ -210,12 +219,15 @@ def materialize_population(bundle, cfg, run, lineage, eid, kind="primary"):
         execution_paths,
     )
 
+    # Freeze scored keys before a reserved scoring attempt can proceed.
     run = Path(run)
     freeze = read_json(run / "final_freeze.json")
     digest = hash_object(freeze)
     event = require_exposure(lineage, eid, digest, ["reserved"])
     paths = execution_paths(run, bundle)
     base = namespace(run, kind)
+
+    # Stage population artifacts before publishing their accepted checkpoint.
     directory = base / "population"
     marker = base / "population_completion.json"
     if marker.exists():

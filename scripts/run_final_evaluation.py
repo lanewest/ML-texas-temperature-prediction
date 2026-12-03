@@ -2,6 +2,7 @@
 
 import os
 
+# Set thread limits before importing numerical libraries.
 for key, value in {
     "OMP_NUM_THREADS": "4",
     "OPENBLAS_NUM_THREADS": "1",
@@ -32,6 +33,7 @@ from scripts.forecasting import final_experiments as experiments
 
 
 def run(args):
+    # Resolve frozen inputs and execute only the requested final-evaluation stage.
     cfg = load_final_config(args.config)
     os.environ.update(thread_env(cfg["resources"]))
     lineage = experiments.lineage_directory(args.output, cfg)
@@ -41,6 +43,8 @@ def run(args):
             if (lineage / "index.json").exists()
             else None
         )
+
+        # Require a frozen experiment and explicit resume for later stages.
         if args.stage != "freeze" and index is None:
             raise WorkflowError(
                 "Run freeze before final execution", 2, "missing_freeze"
@@ -116,6 +120,7 @@ def run(args):
 
 
 def main():
+    # Parse final-runner options and preserve structured failure evidence.
     parser = argparse.ArgumentParser(description=__doc__)
     for name in [
         "source",

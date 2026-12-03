@@ -31,6 +31,7 @@ UNITS = {
 
 
 def pointer(document, selector):
+    # Resolve a JSON pointer so every displayed claim has a precise source.
     if selector == "":
         return document
     if not selector.startswith("/"):
@@ -47,12 +48,14 @@ def pointer(document, selector):
 
 class ClaimRegistry:
     def __init__(self, sources, policy, root):
+        # Keep the reporting policy, evidence sources, and claim records together.
         self.sources = {k: Path(v).resolve() for k, v in sources.items()}
         self.policy = policy
         self.root = Path(root).resolve()
         self.records = []
 
     def resolve(self, name, role, selector, kind, units=None):
+        # Check a claim's source, value type, units, and display precision.
         if kind not in UNITS or (units is not None and units != UNITS[kind]):
             raise WorkflowError("Claim units/kind mismatch")
         path = self.sources[role]
@@ -117,6 +120,7 @@ class ClaimRegistry:
         }
 
     def add(self, name, role, selector, kind, units=None):
+        # Record one resolved claim for later independent verification.
         if any(r["name"] == name for r in self.records):
             raise WorkflowError("Duplicate claim name")
         record = self.resolve(name, role, selector, kind, units)
@@ -124,6 +128,7 @@ class ClaimRegistry:
         return record["formatted_value"]
 
     def verify(self, records=None):
+        # Resolve every recorded claim again against the copied evidence.
         for record in self.records if records is None else records:
             expected = self.resolve(
                 record["name"],
@@ -141,6 +146,7 @@ class ClaimRegistry:
 
 
 def validate_visual_receipt(out, qa, receipt):
+    # Require a review receipt bound to this exact PDF and page rendering.
     out = Path(out)
     if (
         not receipt.get("reviewer")
@@ -167,6 +173,7 @@ def validate_visual_receipt(out, qa, receipt):
 
 
 def render_qa(out):
+    # Render every PDF page and save checksums for the visual-review step.
     out = Path(out)
     qa = out / "qa"
     qa.mkdir()
@@ -225,6 +232,7 @@ def render_qa(out):
 def figures(root, out, cfg, registry):
     import matplotlib
 
+    # Generate figures from accepted predictions and descriptive evidence only.
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     import numpy as np
@@ -267,6 +275,7 @@ def figures(root, out, cfg, registry):
         )
         outputs.append(name)
 
+    # Compare overall MAE using the accepted paired metrics.
     fig, ax = plt.subplots(figsize=(7.2, 3.5))
     values = [
         metrics["overall"]["methods"][m]["mae_c"] for m in ["selected", "persistence"]
@@ -292,6 +301,8 @@ def figures(root, out, cfg, registry):
         )
     ax.margins(y=0.22)
     save(fig, "final-comparison", metrics["overall"])
+
+    # Show every saved prediction through density bins rather than sampling rows.
     fig, ax = plt.subplots(figsize=(7.2, 4))
     mesh = ax.hexbin(
         frame.target_tmax,
@@ -320,6 +331,8 @@ def figures(root, out, cfg, registry):
         },
     )
     fig, ax = plt.subplots(figsize=(7.2, 3.5))
+
+    # Compare both methods within the fixed calendar seasons.
     x = np.arange(4)
     for j, m in enumerate(["selected", "persistence"]):
         ax.bar(
@@ -339,6 +352,8 @@ def figures(root, out, cfg, registry):
     )
     ax.legend()
     save(fig, "seasonal-errors", metrics["seasons"])
+
+    # Plot the training-selected stations on their fixed display calendar.
     series = cases["representative_series"]
     fig, axes = plt.subplots(
         max(1, len(series)), 1, figsize=(7.2, 2.0 * max(1, len(series))), squeeze=False
@@ -396,6 +411,7 @@ def build_report(root, reports_output, receipt_path=None, config_path=None):
     from reportlab.lib.styles import getSampleStyleSheet
     from reportlab.lib import colors
 
+    # Assemble a source-bound report and keep visual acceptance as a separate step.
     root = Path(root).resolve()
     freeze, bundle = ex.load_frozen(root)
     cfg = freeze["config"]
@@ -407,13 +423,19 @@ def build_report(root, reports_output, receipt_path=None, config_path=None):
             raise WorkflowError("Report config changes scientific policy")
     out = Path(reports_output).resolve() / root.name
     ex.verify_final(root, cfg)
+
+    # Accept visual review only when the receipt matches this exact rendering.
     if receipt_path:
         ex.validate_manifest(out / "render_completion.json")
         qa = read_json(out / "qa/rendering.json")
         checks = validate_visual_receipt(out, qa, read_json(receipt_path))
         registry_data = read_json(out / "claims.json")
+
+        # Bind every displayed scientific value to its copied JSON source.
         registry = ClaimRegistry(registry_data["sources"], cfg["reporting"], out)
         registry.records = registry_data["claims"]
+
+        # Re-resolve all registered claims before writing final report artifacts.
         registry.verify()
         atomic_json(out / "qa/visual_review.json", read_json(receipt_path))
         files = [
@@ -445,6 +467,8 @@ def build_report(root, reports_output, receipt_path=None, config_path=None):
             "Report builder requires a fresh destination", 2, "occupied_output"
         )
     out.mkdir(parents=True)
+
+    # Copy immutable evidence into the report before creating displayed claims.
     inputs = out / "evidence"
     inputs.mkdir()
     diag = ex.diagnostic_reference(root)
@@ -467,6 +491,8 @@ def build_report(root, reports_output, receipt_path=None, config_path=None):
     for name in ["reproduction", "verification", "final_freeze"]:
         shutil.copyfile(root / (name + ".json"), inputs / (name + ".json"))
         sources[name] = inputs / (name + ".json")
+
+    # Collect stage-specific measurements for both primary and replay runs.
     execution_resources = []
     for kind in ["primary", "reproducibility_replay"]:
         for stage, attempt in [
@@ -499,6 +525,7 @@ def build_report(root, reports_output, receipt_path=None, config_path=None):
     shutil.copyfile(prep, inputs / "source_audit.json")
     sources["source_audit"] = inputs / "source_audit.json"
     # Reconstruct historical comparisons directly from manifest-validated cell evidence.
+    # Recover historical comparisons from accepted saved cell metrics.
     history = []
     for phase, run in [
         ("comparison", Path(paths["comparison_run"])),
@@ -593,6 +620,8 @@ def build_report(root, reports_output, receipt_path=None, config_path=None):
             else "The selected configuration was fixed before final evaluation."
         ),
     )
+
+    # Describe raw measurements separately from eligible modeling examples.
     source_counts = []
     for key in [
         "source_rows",
@@ -620,6 +649,8 @@ def build_report(root, reports_output, receipt_path=None, config_path=None):
         + ". Exact station-calendar targets and historical features avoid row-shift errors. Identical duplicates collapse; conflicting later duplicate records are discarded by the documented first-record policy. Quality flags, invalid values and inconsistent daily extrema are audited; rejected/missing targets are excluded. Predictors other than current TMAX may remain missing for training-fitted handling. Measurement counts exclude repeated lag-window copies and identifiers.",
     )
     context = read_json(sources["context"])
+
+    # Disclose clock coverage and the retrospective availability assumption.
     clock_counts = []
     for key in context["timing"]["clock_categories"]:
         clock_counts.append(
@@ -674,6 +705,8 @@ def build_report(root, reports_output, receipt_path=None, config_path=None):
         + claim("final_n", "metrics", "/n", "count")
         + ". Historical tuning used expanding windows with calendar boundaries shared by all stations; confirmation preceded this held-out period. All learned preprocessing and choices use training data. Training targets precede the first validation/test issue day. The model remains fixed during evaluation.",
     )
+
+    # Describe the shared chronological cutoffs used by the experiments.
     fold_descriptions = []
     for i, fold in enumerate(comparison_design["folds"]):
         values = {
@@ -731,6 +764,8 @@ def build_report(root, reports_output, receipt_path=None, config_path=None):
             + confirmation["evaluation_end"]
             + ". These calendar boundaries apply across all stations. Full/recent history ablations retain the same validation keys. Transform fitting and tuning stay inside these training windows.",
         )
+
+    # Record selected estimator settings without introducing another search.
     setting_labels = []
     for key, value in freeze["selected_settings"]["boosting"].items():
         kind = (
@@ -833,6 +868,8 @@ def build_report(root, reports_output, receipt_path=None, config_path=None):
                 ]
             )
         blocks.append(("table", historical_rows))
+
+    # Display both methods using the same final scored population.
     for method in ["selected", "persistence"]:
         text = (
             method
@@ -909,6 +946,8 @@ def build_report(root, reports_output, receipt_path=None, config_path=None):
         + claim("tail_overlap", "extremes", "/intersection_rows", "count")
         + " is retained, not forced into a partition.",
     )
+
+    # Keep extreme-temperature weaknesses visible alongside aggregate improvement.
     for tail in ["cold", "hot"]:
         paragraph(
             tail.capitalize() + " targets",
@@ -937,6 +976,8 @@ def build_report(root, reports_output, receipt_path=None, config_path=None):
             )
             + ". Negative skill means persistence has lower MAE for this subset. Regional absolute thresholds do not define locally unusual weather for every station.",
         )
+
+    # Describe paired uncertainty and its feasibility or completion status.
     bootstrap = read_json(sources["bootstrap"])
     uncertainty = "Disposition: " + bootstrap["status"] + ". "
     if bootstrap["status"] == "completed":
@@ -1007,6 +1048,8 @@ def build_report(root, reports_output, receipt_path=None, config_path=None):
         + claim("projection", "projection", "/projected_seconds", "duration")
         + ". One independent clean pretest refit reproduced the primary predictions and published statistics at the declared tolerances. Primary evidence is retained. Complete score/bootstrap resources, all attempts and journal links remain in the scientific run and diagnostic checkpoints. Saved report rendering adds no model fits or exposures.",
     )
+
+    # Report measured costs with their original stage and RSS definitions.
     resource_rows = [
         [
             "Measured owned-worker execution",
@@ -1037,6 +1080,8 @@ def build_report(root, reports_output, receipt_path=None, config_path=None):
         "Limitations",
         "This is a retrospective daily-summary experiment assuming the issue-day summary is already available. Operational publication availability is not verified. Observation-time coverage and agreement were inspected; unknown clocks and changing daily reporting windows prevent an operational claim or an invented hour-of-day feature. Source context retains quantified timing feasibility and station-year coverage. Historical climate, instrumentation, missingness and station-network changes may shift distributions; pooled results weight denser station-days. Neighboring stations share weather, so these scores do not demonstrate performance at unseen locations. Autocorrelation may exceed the chosen bootstrap block. The worst errors are diagnostic extremes, not typical gains. Pretest representatives remain fixed even when absent in the display period.",
     )
+
+    # Generate figures only after their claims and evidence sources are bound.
     names = figures(root, out, cfg, registry)
     for name in names:
         blocks.append(("figure", name))
@@ -1089,6 +1134,8 @@ def build_report(root, reports_output, receipt_path=None, config_path=None):
         "exposures_added": 0,
     }
     atomic_json(out / "reporting_provenance.json", provenance)
+
+    # Build the human-readable PDF and Markdown from the same report blocks.
     styles = getSampleStyleSheet()
     styles["BodyText"].fontSize = 9
     styles["BodyText"].leading = 13
@@ -1172,6 +1219,8 @@ def build_report(root, reports_output, receipt_path=None, config_path=None):
         bottomMargin=45,
     ).build(story, onFirstPage=footer, onLaterPages=footer)
     (out / "report.md").write_text("\n".join(markdown))
+
+    # Render all pages and leave visual acceptance to a bound review receipt.
     qa = render_qa(out)
     ex.publish_manifest(
         out,

@@ -14,6 +14,7 @@ from .artifacts import (
 )
 from .final_config import scientific_policy
 
+# Only these declared modules may contribute to the scientific runtime.
 SCIENTIFIC_FILES = [
     "scripts/run_final_evaluation.py",
     *[
@@ -66,6 +67,7 @@ _EXTERNAL = {
 
 
 def scientific_code_identity(root=ROOT):
+    # Hash the declared scientific modules and reject unscoped imports.
     root = Path(root)
     digests = {}
     for name in SCIENTIFIC_FILES:
@@ -75,6 +77,8 @@ def scientific_code_identity(root=ROOT):
                 "Missing scientific source: " + name, 2, "incomplete_runtime"
             )
         tree = ast.parse(path.read_text(), filename=name)
+
+        # Reject local helpers or external libraries outside the declared scope.
         for node in ast.walk(tree):
             local = []
             external = []
@@ -116,6 +120,7 @@ def scientific_code_identity(root=ROOT):
 
 
 def scientific_provenance(cfg):
+    # Bind the scientific code, installed packages, and chosen policy.
     current = environment()
     current["packages"] = {
         n: importlib.metadata.version(n) for n in SCIENTIFIC_PACKAGES
@@ -129,6 +134,7 @@ def scientific_provenance(cfg):
 
 
 def scientific_identity(bundle, cfg, provenance=None):
+    # Derive an identity from accepted historical inputs and refit provenance.
     return hash_object(
         {
             "schema_version": 1,
@@ -140,6 +146,7 @@ def scientific_identity(bundle, cfg, provenance=None):
 
 
 def resolve_bound_path(legacy, digest, relocation=None):
+    # Apply allowed relocations without accepting changed input bytes.
     relocation = relocation or {}
     files = relocation.get("files", relocation)
     candidate = files.get(str(legacy), str(legacy))
@@ -160,6 +167,7 @@ def resolve_bound_path(legacy, digest, relocation=None):
 def _manifest(path, identity=None, required=()):
     from .artifacts import validate_manifest
 
+    # Require both a valid manifest and the requested artifact roles.
     m = validate_manifest(path, identity)
     if not set(required) <= set(m["artifacts"]):
         raise WorkflowError(
@@ -171,6 +179,7 @@ def _manifest(path, identity=None, required=()):
 def _prior_journal(path):
     import json
 
+    # Check the sequence and hash links in the legacy exposure journal.
     events = []
     previous = None
     for line in Path(path).read_text().splitlines():
@@ -207,6 +216,8 @@ def audit_legacy_predictions(root, reports, selected):
     }
     seen = set()
     pooled = {}
+
+    # Read only completed immutable historical prediction artifacts.
     for marker in sorted(Path(root).glob("cells/*/*/attempts/*/completion.json")):
         m = validate_manifest(marker)
         attempt = marker.parent
@@ -295,6 +306,8 @@ def audit_legacy_predictions(root, reports, selected):
             pooled.setdefault(key[0], []).append(
                 error_sums(frame.target_tmax, frame.prediction)
             )
+
+    # Require the complete declared matrix before accepting historical selection.
     if seen != expected:
         raise WorkflowError("Incomplete accepted historical matrix")
     report = read_json(Path(reports) / "ablation.json")
@@ -326,6 +339,7 @@ def validate_inputs(
     from .artifacts import validate_manifest
     from .history_config import EXPANDED, DEFAULT_CONFIG as HISTORY_DEFAULT
 
+    # Verify accepted historical evidence before allowing final execution.
     relocation = relocation or {}
     roles = relocation.get("paths", {})
     source = Path(source).resolve()
@@ -337,6 +351,8 @@ def validate_inputs(
     source_hash = file_hash(source)
     if source_hash != expected["source_sha256"]:
         raise WorkflowError("Source snapshot differs", 3, "source_identity")
+
+    # Verify history artifacts and bind them back to the raw source snapshot.
     hm = _manifest(hp, expected["history_identity"])
     for role in [
         "history_table",
@@ -375,6 +391,8 @@ def validate_inputs(
         or original_audit["source_scope"]["units"] != "degrees Celsius"
     ):
         raise WorkflowError("Parent source quality/units not established")
+
+    # Require the completed comparison and its frozen scored populations.
     cm = _manifest(
         comparison / "completion.json",
         hm["producer"]["reference_identity"],
@@ -395,6 +413,8 @@ def validate_inputs(
     )
     _manifest(selection / "confirmation_completion.json", expected["experiment_id"])
     _manifest(selection / "completion.json", expected["experiment_id"])
+
+    # Check selected settings against the completed historical confirmation.
     selected = read_json(selection / "selected_configuration.json")
     freeze = selected["frozen_selection"]
     _manifest(
@@ -423,6 +443,8 @@ def validate_inputs(
     for legacy, digest in freeze["tuning_evidence"].items():
         path = resolve_bound_path(legacy, digest, relocation)
         evidence["frozen_tuning/" + path.name] = digest
+
+    # Verify that confirmation access followed its recorded reservation.
     events = _prior_journal(selection / "exposures.jsonl")
     if (
         events != selected["complete_exposure_log"]
@@ -463,6 +485,8 @@ def validate_inputs(
         elif state not in ["failed", "interrupted", "possibly_exposed"]:
             raise WorkflowError("Invalid historical exposure state")
         phase = state
+
+    # Require independent acceptance of the saved historical evidence.
     accepted = read_json(reports / "acceptance.json")
     if (
         accepted["status"] != "passed"
@@ -488,6 +512,8 @@ def validate_inputs(
         }
 
     audit_path = hp.parent / hm["feature_audit"]
+
+    # Bind accepted inputs by content hash, independently of their current paths.
     files = {
         "source": source_hash,
         "history_manifest": file_hash(hp),
@@ -541,6 +567,7 @@ def validate_inputs(
 def descriptive_context(paths, cfg):
     import pandas as pd
 
+    # Read coverage and timing metadata without using final target values.
     hm = _manifest(paths["history_manifest"])
     audit = read_json(Path(paths["feature_audit"]))
     coverage_path = Path(paths["coverage"])

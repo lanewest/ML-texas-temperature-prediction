@@ -115,6 +115,8 @@ def history_fixture(p, test):
         cwd=ROOT,
     )
     test.assertEqual(run.returncode, 0, run.stderr)
+
+    # Build accepted miniature history inputs for real CLI recovery tests.
     reference = p / "reference"
     reference.mkdir()
     pops = materialize_populations(
@@ -229,6 +231,7 @@ class HistoryRunnerTests(unittest.TestCase):
     def runner(self, config, history, reference, output, stage, resume=False):
         import subprocess
 
+        # Invoke the history CLI so integration tests cover argument routing too.
         cmd = [
             sys.executable,
             str(ROOT / "scripts/run_history_experiments.py"),

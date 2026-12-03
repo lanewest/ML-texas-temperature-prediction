@@ -2,6 +2,7 @@
 
 import os
 
+# Set thread limits before importing numerical libraries.
 for k, v in {
     "OMP_NUM_THREADS": "4",
     "OPENBLAS_NUM_THREADS": "1",
@@ -30,6 +31,7 @@ from forecasting.history_experiments import supervised_history_worker
 
 
 def prepare(args):
+    # Run history preparation under a lock and publish an immutable manifest.
     cfg = load_history_config(args.config)
     os.environ.update(thread_env(cfg["resources"]))
     parent = resolve_parent(args.preparation_manifest, args.reference_run, cfg)
@@ -40,6 +42,8 @@ def prepare(args):
     }
     identity = hash_object(payload)
     out = args.output.resolve()
+
+    # Serialize publication so two workers cannot accept the same output.
     with run_lock(out.parent / ("." + out.name + ".lock")):
         if out.exists() and any(out.iterdir()):
             if not args.resume:
@@ -63,6 +67,8 @@ def prepare(args):
                         2,
                         "identity_mismatch",
                     )
+
+        # Keep new history output separate from earlier attempts.
         attempt = out / "attempts" / uuid.uuid4().hex
         attempt.mkdir(parents=True)
         request = {
@@ -152,6 +158,7 @@ def prepare(args):
 
 
 def main():
+    # Parse history-preparation options and route worker or supervisor execution.
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--preparation-manifest", type=Path)
     p.add_argument("--reference-run", type=Path)

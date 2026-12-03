@@ -7,6 +7,7 @@ from pathlib import Path
 
 
 def merge(sources, destination):
+    # Merge source CSVs with matching headers into a new compressed file.
     if destination.exists():
         raise ValueError(f"Output already exists: {destination}")
     destination.parent.mkdir(parents=True, exist_ok=True)

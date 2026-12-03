@@ -500,6 +500,7 @@ class FinalPipelineTests(unittest.TestCase):
         import subprocess, sys, os
         from scripts.forecasting.artifacts import thread_env
 
+        # Run a final-stage CLI against the explicitly tagged synthetic experiment.
         args = [
             sys.executable,
             "-B",

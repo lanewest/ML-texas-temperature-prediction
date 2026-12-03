@@ -13,6 +13,7 @@ EXPECTED = [
 
 
 def validate_folds(folds):
+    # Require shared chronological windows with training targets available before issue.
     try:
         actual = [
             (
@@ -31,7 +32,10 @@ def validate_folds(folds):
 
 
 def fold_masks(frame, fold):
+    # Select eligible training and later validation rows by exact target dates.
     target = pd.to_datetime(frame["target_date"])
+
+    # Require usable targets and current TMAX for the common baseline population.
     eligible = np.isfinite(frame["target_tmax"]) & np.isfinite(frame["TMAX"])
     train = eligible & target.between(fold["train_start"], fold["train_target_end"])
     val = eligible & target.between(fold["evaluation_start"], fold["evaluation_end"])
@@ -81,6 +85,7 @@ def population_accounting(frame, fold, train, val):
 
 
 def source_target_accounting(audit_table, fold, accounting):
+    # Reconcile unavailable targets against the source-date audit.
     result = {}
     for group, start, end in [
         ("training", fold["train_start"], fold["first_issue_day"]),
@@ -125,6 +130,7 @@ def materialize_populations(table, cfg, directory, target_audit_path=None):
     from pathlib import Path
     from .artifacts import atomic_json, key_hash
 
+    # Save common scored keys so every candidate evaluates the same observations.
     out = Path(directory)
     out.mkdir(parents=True, exist_ok=True)
     frame = pd.read_parquet(

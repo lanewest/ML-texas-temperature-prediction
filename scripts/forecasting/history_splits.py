@@ -13,6 +13,7 @@ from .splits import fold_masks, population_accounting, source_target_accounting
 
 
 def history_paths(manifest):
+    # Resolve the history table and its bound preparation sidecars.
     path = Path(manifest).resolve()
     m = validate_manifest(path)
     required = [
@@ -29,6 +30,7 @@ def history_paths(manifest):
 def materialize_history_populations(
     manifest, reference_run, cfg, directory, histories=None
 ):
+    # Freeze shared scored keys for both historical training starts.
     m, paths = history_paths(manifest)
     out = Path(directory)
     out.mkdir(parents=True, exist_ok=True)
@@ -44,6 +46,8 @@ def materialize_history_populations(
     audit = pd.read_parquet(paths["target_eligibility"])
     results = []
     validate_manifest(Path(reference_run) / "population/completion.json")
+
+    # Keep evaluation keys identical for the full- and recent-history candidates.
     for fold in cfg["tuning_folds"]:
         original = read_json(
             Path(reference_run) / "population" / (fold["id"] + ".json")

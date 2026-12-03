@@ -10,13 +10,16 @@ from sklearn.ensemble import HistGradientBoostingRegressor
 from .artifacts import FEATURES, WorkflowError
 
 
+# Retain an audit of training-empty columns alongside sklearn imputation.
 class RecordingImputer(SimpleImputer):
     def fit(self, X, y=None):
+        # Record training-empty columns before learning median fill values.
         self.empty_training_columns_ = np.isnan(np.asarray(X)).all(axis=0)
         return super().fit(X, y)
 
 
 def candidates(cfg):
+    # Enumerate persistence, ridge penalties, and the declared boosting candidates.
     return (
         [{"id": "persistence", "family": "persistence", "params": {}}]
         + [
@@ -35,8 +38,11 @@ def candidates(cfg):
 
 
 def make_model(candidate, cfg):
+    # Create a fresh estimator so preprocessing never leaks across folds.
     if candidate["family"] == "persistence":
         return None
+
+    # Keep imputation and scaling inside the fold-fitted ridge pipeline.
     if candidate["family"] == "ridge":
         return Pipeline(
             [
@@ -48,6 +54,8 @@ def make_model(candidate, cfg):
                 ),
             ]
         )
+
+    # Combine fixed boosting policy with this candidate's declared parameters.
     if candidate["family"] == "boosting":
         params = {k: v for k, v in cfg["boosting"].items() if k != "candidates"}
         return HistGradientBoostingRegressor(**params, **candidate["params"])
@@ -55,6 +63,7 @@ def make_model(candidate, cfg):
 
 
 def serializable(value):
+    # Convert numerical parameters into values that JSON can record safely.
     if isinstance(value, dict):
         return {k: serializable(v) for k, v in value.items()}
     if isinstance(value, (list, tuple, np.ndarray)):
@@ -71,6 +80,7 @@ def serializable(value):
 def fit_metadata(model, candidate, features):
     from .artifacts import numerical_libraries
 
+    # Record fitted preprocessing statistics and the exact estimator settings.
     meta = {
         "numerical_libraries": numerical_libraries(),
         "candidate": candidate,
@@ -87,6 +97,8 @@ def fit_metadata(model, candidate, features):
             "transformed_features": ["TMAX"],
             "resolved_parameters": {},
         }
+
+    # Record training-only imputation and scaling statistics for reproducibility.
     if isinstance(model, Pipeline):
         imp = model.named_steps["imputer"]
         scaler = model.named_steps["scaler"]
@@ -115,6 +127,7 @@ def fit_metadata(model, candidate, features):
 
 
 def validate_boosting_training(X, features):
+    # Reject training columns unsupported by the pinned boosting implementation.
     empty = np.isnan(X).all(axis=0)
     if empty.any():
         names = [name for name, missing in zip(features, empty) if missing]

@@ -128,6 +128,7 @@ DEFAULT_CONFIG = {
 
 
 def validate_final_config(value):
+    # Reject unsupported final-test policies and invalid resource limits.
     try:
         c = copy.deepcopy(value)
         fixture = c.pop("fixture", False)
@@ -144,6 +145,8 @@ def validate_final_config(value):
                 ):
                     raise ValueError("Invalid fixture identity: " + k)
                 expected["accepted_selection"][k] = a[k]
+
+            # Validate host budgets separately from fixed scientific policies.
             resources = c["resources"]
             if set(resources) != set(expected["resources"]):
                 raise ValueError("Unknown fixture resource field")
@@ -185,14 +188,17 @@ def validate_final_config(value):
 
 
 def load_final_config(path):
+    # Load the configuration and require the supported final-test contract.
     return validate_final_config(read_json(path))
 
 
 def scientific_policy(cfg):
+    # Copy the frozen policy while excluding presentation-only settings.
     return {k: copy.deepcopy(v) for k, v in cfg.items() if k != "reporting"}
 
 
 def require_real(cfg):
+    # Block fixture-only configurations from real-data execution.
     if cfg.get("fixture"):
         raise WorkflowError(
             "Fixture output cannot be accepted as real evidence", 2, "fixture_only"
@@ -200,6 +206,7 @@ def require_real(cfg):
 
 
 def worker_resources(cfg, stage):
+    # Resolve the resource limits for the requested execution stage.
     r = dict(cfg["resources"])
     r["max_cell_seconds"] = (
         cfg["bootstrap"]["max_seconds"]

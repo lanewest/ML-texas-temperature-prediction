@@ -39,6 +39,7 @@ class WorkflowError(Exception):
 
 
 def canonical(value):
+    # Encode stable JSON so equivalent values receive the same hash.
     return json.dumps(
         value,
         sort_keys=True,
@@ -49,15 +50,18 @@ def canonical(value):
 
 
 def hash_object(value):
+    # Hash the canonical JSON representation of a value.
     return hashlib.sha256(canonical(value)).hexdigest()
 
 
 def file_hash(path):
+    # Read the file in bounded chunks while calculating its checksum.
     with Path(path).open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
 def read_json(path):
+    # Convert file and JSON errors into a consistent workflow failure.
     try:
         return json.loads(
             Path(path).read_text(),
@@ -157,6 +161,8 @@ def validate_scientific_contract(cfg):
             "persist_fitted_models": False,
         },
     }
+
+    # Allow only explicitly declared fields to vary from the fixed policy.
     variable = {
         "source": {"expected_sha256"},
         "preparation": {"chunk_rows"},
@@ -171,6 +177,8 @@ def validate_scientific_contract(cfg):
         for key, value in policies.items():
             if canonical(cfg[group][key]) != canonical(value):
                 raise ValueError("unsupported " + group + "." + key)
+
+    # Reject unknown keys in resource and reference-baseline settings.
     schemas = {
         "resources": {
             "workers",
@@ -219,6 +227,8 @@ def validate_scientific_contract(cfg):
     ]:
         if type(cfg["resources"][key]) is not int:
             raise ValueError("integer resource required: " + key)
+
+    # Require unique candidate identifiers across every model family.
     all_ids = [
         "persistence",
         *[f"ridge{a:g}" for a in cfg["ridge"]["alphas"]],
@@ -226,6 +236,8 @@ def validate_scientific_contract(cfg):
     ]
     if len(set(all_ids)) != len(all_ids):
         raise ValueError("candidate IDs collide across families")
+
+    # Changing the declared candidate budget requires a documented revision.
     defaults = [
         {
             "id": "GB1",
@@ -263,6 +275,7 @@ def validate_scientific_contract(cfg):
 
 
 def load_config(path):
+    # Check the complete configuration before any data or model work starts.
     cfg = read_json(path)
     try:
         required = {
@@ -441,6 +454,8 @@ def load_config(path):
         ) and not cfg.get("budget_revision", {}).get("reason"):
             raise ValueError("candidate budget changes require a revision reason")
         validate_folds(cfg["folds"])
+
+        # Check nested scientific policies as well as basic value types.
         validate_scientific_contract(cfg)
         canonical(cfg)
     except (KeyError, TypeError, ValueError) as e:
@@ -451,6 +466,7 @@ def load_config(path):
 
 
 def re_full_sha(value):
+    # Accept only full lowercase SHA-256 strings.
     return (
         isinstance(value, str)
         and len(value) == 64
@@ -459,6 +475,7 @@ def re_full_sha(value):
 
 
 def key_hash(keys):
+    # Hash unique station/date keys in a stable order.
     rows = sorted((str(s), str(d)[:10]) for s, d in keys)
     if any(not s or any(c in s for c in "\t\r\n") for s, _ in rows):
         raise WorkflowError("Invalid station key")
@@ -472,12 +489,15 @@ def key_hash(keys):
     if len(rows) != len(set(rows)):
         raise WorkflowError("Duplicate scored keys")
     h = hashlib.sha256()
+
+    # Sort keys so identity does not depend on input row order.
     for s, d in rows:
         h.update(f"{s}\t{d}\n".encode())
     return h.hexdigest()
 
 
 def atomic_json(path, value):
+    # Write to a temporary file before publishing the complete JSON document.
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
@@ -496,6 +516,7 @@ def atomic_json(path, value):
 
 
 def publish_manifest(directory, name, identity, files, extra=None):
+    # Publish checksums only after all required artifacts exist.
     directory = Path(directory)
     artifacts = {}
     for rel in files:
@@ -515,6 +536,7 @@ def publish_manifest(directory, name, identity, files, extra=None):
 
 
 def validate_manifest(path, expected_identity=None):
+    # Reject missing or changed files before reusing completed work.
     path = Path(path)
     m = read_json(path)
     if m.get("schema_version") != 1 or m.get("status") != "completed":
@@ -546,6 +568,7 @@ CELL_ARTIFACTS = [
 
 
 def validate_cell_completion(attempt, identity, experiment_id, candidate_id, fold_id):
+    # Check both the generic manifest and the scientific cell contract.
     m = validate_manifest(Path(attempt) / "completion.json", identity)
     if set(m["artifacts"]) != set(CELL_ARTIFACTS):
         raise WorkflowError("Incomplete cell artifact contract")
@@ -572,6 +595,7 @@ def numerical_libraries():
     import sklearn.ensemble
     from threadpoolctl import threadpool_info, threadpool_limits
 
+    # Record library builds and thread-pool details used for numerical work.
     with (
         threadpool_limits(
             limits=int(os.environ.get("OPENBLAS_NUM_THREADS", "1")), user_api="blas"
@@ -594,6 +618,7 @@ def numerical_libraries():
 
 
 def environment():
+    # Capture Python, platform, package, and machine information.
     return {
         "python": platform.python_version(),
         "system": platform.system(),
@@ -621,6 +646,7 @@ def environment():
 
 
 def implementation_fingerprint():
+    # Bind the run to the current source files and configurations.
     files = sorted(
         list((ROOT / "scripts").rglob("*.py"))
         + list((ROOT / "configs").glob("*.json"))
@@ -630,6 +656,7 @@ def implementation_fingerprint():
 
 
 def provenance(config, source_sha):
+    # Record the exact data, configuration, code, and environment identities.
     docs = ["ProjectSpecifications.md", "specs/001-model-comparison/spec.md"]
     documents = {
         name: file_hash(ROOT / name) if (ROOT / name).is_file() else None
@@ -646,10 +673,12 @@ def provenance(config, source_sha):
 
 
 def identity_for(config, source_sha):
+    # Derive the run identity from its complete provenance record.
     return hash_object(provenance(config, source_sha))
 
 
 def thread_env(resources):
+    # Return the configured numerical thread limits for worker processes.
     return {
         **os.environ,
         "OMP_NUM_THREADS": str(resources["openmp_threads"]),
@@ -661,6 +690,7 @@ def thread_env(resources):
 
 
 def preflight(resources, path):
+    # Check available RAM and staging-disk space before launching work.
     memory = psutil.virtual_memory()
     requested = Path(path).resolve()
     path = requested
@@ -696,6 +726,7 @@ def preflight(resources, path):
 
 @contextlib.contextmanager
 def run_lock(path):
+    # Prevent concurrent processes from publishing into the same run directory.
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     token = uuid.uuid4().hex
@@ -737,6 +768,7 @@ def run_lock(path):
 
 def terminate_tree(proc):
     # Each supervised process owns a new session; terminate only that process group.
+    # Stop the worker and its descendants without leaving owned work running.
     if os.name == "posix":
         try:
             os.killpg(proc.pid, signal.SIGTERM)
@@ -761,6 +793,7 @@ def terminate_tree(proc):
 
 
 def supervise(command, resources, cwd=None, ownership_path=None, staging_path=None):
+    # Run one worker while enforcing time, memory, and ownership limits.
     start = time.monotonic()
     peak = None
     reason = None
@@ -791,6 +824,8 @@ def supervise(command, resources, cwd=None, ownership_path=None, staging_path=No
         if ownership_path is not None:
             assert_worker_stopped(Path(ownership_path).parent)
         can_write_partial = True
+
+        # Check host and staging resources before starting the worker.
         measured = preflight(
             resources, staging_path if staging_path is not None else cwd or ROOT
         )
@@ -798,6 +833,8 @@ def supervise(command, resources, cwd=None, ownership_path=None, staging_path=No
             atomic_json(partial_path, {"status": "running", **record()})
         launch_command = command
         ownership = None
+
+        # Publish worker ownership before allowing the guarded process to execute.
         if ownership_path is not None:
             ownership_path = Path(ownership_path)
             ownership = {
@@ -834,9 +871,13 @@ def supervise(command, resources, cwd=None, ownership_path=None, staging_path=No
             }
             ownership.update(phase="released", worker=worker, process_group=proc.pid)
             atomic_json(ownership_path, ownership)
+
+        # Sample the process tree and enforce the unchanged resource limits.
         while proc.poll() is None:
             try:
                 parent = psutil.Process(proc.pid)
+
+                # Count supervisor, worker, and descendants using the existing RSS definition.
                 processes = [psutil.Process(), parent, *parent.children(recursive=True)]
                 rss = 0
                 for p in processes:
@@ -853,6 +894,8 @@ def supervise(command, resources, cwd=None, ownership_path=None, staging_path=No
                     4,
                     "monitor_unavailable",
                 ) from e
+
+            # Persist partial measurements so interrupted runs retain resource evidence.
             if partial_path and time.monotonic() >= next_snapshot:
                 atomic_json(partial_path, {"status": "running", **record()})
                 next_snapshot = time.monotonic() + 1
@@ -874,6 +917,8 @@ def supervise(command, resources, cwd=None, ownership_path=None, staging_path=No
                 },
             )
         return proc.returncode, stdout, record()
+
+    # Stop owned work and preserve measurements before propagating the failure.
     except BaseException as e:
         previous = getattr(e, "record", {}) or {}
         measured = measured or previous.get("preflight")
@@ -917,6 +962,7 @@ class ResourceFailure(WorkflowError):
 
 
 def process_identity():
+    # Pair the PID with its host and creation time to avoid PID-reuse mistakes.
     return {
         "host": socket.gethostname(),
         "pid": os.getpid(),
@@ -925,6 +971,7 @@ def process_identity():
 
 
 def recover_attempt(attempt, identity):
+    # Reconcile saved state without reusing incomplete or live work.
     attempt = Path(attempt)
     status = (
         read_json(attempt / "status.json")
@@ -974,6 +1021,7 @@ def recover_attempt(attempt, identity):
 
 
 def identity_alive(owner):
+    # Check that this exact process still exists on the recorded host.
     if owner.get("host") != socket.gethostname():
         raise WorkflowError(
             "Worker ownership belongs to another host", 2, "lock_conflict"
@@ -1012,6 +1060,7 @@ def owned_group_alive(record):
 
 
 def assert_worker_stopped(attempt):
+    # Require durable proof that earlier owned work has stopped.
     path = Path(attempt) / "worker_ownership.json"
     if not path.exists():
         return  # Original feature001 attempts remain readable.

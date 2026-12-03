@@ -61,6 +61,8 @@ class PreparationCLITests(unittest.TestCase):
 
 class ExperimentCLITests(unittest.TestCase):
     def build_fixture(self, p):
+
+        # Create a tiny multi-station source spanning the chronological folds.
         rows = []
         for sid, offset in [("A", 0), ("B", 10)]:
             for year in [1950, 2000, 2005, 2010]:
@@ -95,6 +97,8 @@ class ExperimentCLITests(unittest.TestCase):
         return cfg, conf, out
 
     def runner(self, conf, out, experiments, stage, resume=False, start_only=False):
+
+        # Exercise the real CLI with synthetic input and isolated output paths.
         command = [
             sys.executable,
             str(ROOT / "scripts/run_experiments.py"),

@@ -18,6 +18,7 @@ from forecasting.experiments import summarize_experiment
 
 
 def main():
+    # Render verified saved results without launching another model fit.
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--run", type=Path, required=True)
     p.add_argument("--reports-output", type=Path, required=True)

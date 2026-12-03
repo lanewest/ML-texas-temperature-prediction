@@ -32,12 +32,17 @@ TEMPS = ["TMIN", "TMAX"]
 
 
 def parse_attributes(raw):
+    # Separate NOAA quality flags from the observation-time token.
     raw = raw or ""
     parts = raw.split(",")
     if len(parts) > 4:
         raise WorkflowError("Uninterpretable NOAA attribute layout")
+
+    # Keep quality/source flags separate from the optional daily clock.
     flags = (parts + ["", "", ""])[:3]
     token = parts[3].strip() if len(parts) == 4 else ""
+
+    # Classify missing, end-of-day, valid, and malformed clock tokens.
     if not token:
         kind = "missing"
     elif token == "2400":
@@ -63,6 +68,7 @@ def parse_attributes(raw):
 
 
 def clean_observation(raw, cfg):
+    # Validate one station-day and mark unusable measurements as missing.
     station = raw["STATION"]
     if not station or any(c in station for c in "\t\r\n"):
         raise WorkflowError("Missing or invalid station identifier")
@@ -74,6 +80,8 @@ def clean_observation(raw, cfg):
         raise WorkflowError("Invalid observation date") from e
     if not cfg["source"]["start_date"] <= day.isoformat() <= cfg["source"]["end_date"]:
         raise WorkflowError("Observation outside selected dates")
+
+    # Keep station metadata even when individual temperatures are unusable.
     result = {"STATION": station, "DATE": day.isoformat(), "NAME": raw.get("NAME", "")}
     for name in ["LATITUDE", "LONGITUDE", "ELEVATION"]:
         try:
@@ -92,6 +100,8 @@ def clean_observation(raw, cfg):
         and not bounds["west"] <= result["LONGITUDE"] <= bounds["east"]
     ):
         raise WorkflowError("Longitude outside selected region")
+
+    # Apply quality flags and record why each rejected temperature is missing.
     for name in TEMPS:
         attr = parse_attributes(raw.get(name + "_ATTRIBUTES", ""))
         result[name + "_attributes"] = attr
@@ -120,6 +130,8 @@ def clean_observation(raw, cfg):
         result[name + "_reason"] = reason
         result[name + "_raw"] = raw.get(name, "")
         result[name + "_ATTRIBUTES"] = raw.get(name + "_ATTRIBUTES", "")
+
+    # Reject both extrema when the daily minimum exceeds the maximum.
     result["pair_invalidated"] = bool(result["TMIN"] > result["TMAX"])
     if result["pair_invalidated"]:
         for name in TEMPS:
@@ -129,6 +141,7 @@ def clean_observation(raw, cfg):
 
 
 def station_features(records, target_coverage=None):
+    # Build next-day targets and exact-date lags for one station.
     frame = (
         pd.DataFrame(records).sort_values("DATE", kind="stable").reset_index(drop=True)
     )
@@ -136,6 +149,8 @@ def station_features(records, target_coverage=None):
     for c in ["TMIN", "TMAX", "LATITUDE", "LONGITUDE", "ELEVATION"]:
         frame[c] = frame[c].astype("float32")
     frame["target_date"] = frame["DATE"] + pd.Timedelta(days=1)
+
+    # Match tomorrow by calendar date; the next row may skip missing days.
     history = frame.set_index("DATE")[TEMPS]
     frame["target_tmax"] = history["TMAX"].reindex(frame["target_date"]).to_numpy()
     if target_coverage is not None:
@@ -151,10 +166,14 @@ def station_features(records, target_coverage=None):
         target_coverage.update(
             zip(frame.target_date.dt.strftime("%Y-%m-%d"), categories)
         )
+
+    # Look up each earlier date without shifting across calendar gaps.
     for lag in (1, 2, 3):
         old = history.reindex(frame["DATE"] - pd.Timedelta(days=lag))
         for name in TEMPS:
             frame[f"{name.lower()}_lag_{lag}d"] = old[name].to_numpy()
+
+    # Encode the known target day as a repeating annual cycle.
     phase = 2 * np.pi * (frame["target_date"].dt.dayofyear - 1) / 365.2425
     frame["season_sin"] = np.sin(phase).astype("float32")
     frame["season_cos"] = np.cos(phase).astype("float32")
@@ -172,15 +191,19 @@ def station_features(records, target_coverage=None):
         "season_sin",
         "season_cos",
     ]
+
+    # Retain only examples with an observed usable next-day target.
     return frame.loc[frame.target_tmax.notna(), columns].copy()
 
 
 class Writer:
     def __init__(self, path):
+        # Delay creating the Parquet writer until the first nonempty frame.
         self.path = Path(path)
         self.writer = None
 
     def write(self, frame):
+        # Append a nonempty frame using the first batch's schema.
         if frame.empty:
             return
         table = pa.Table.from_pandas(frame, preserve_index=False)
@@ -189,11 +212,13 @@ class Writer:
         self.writer.write_table(table)
 
     def close(self):
+        # Close the Parquet file only if a batch opened it.
         if self.writer:
             self.writer.close()
 
 
 def prepare_data(source, output, cfg, audit_only=False):
+    # Stage station-days on disk, then clean and audit one station at a time.
     source = Path(source)
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
@@ -201,12 +226,16 @@ def prepare_data(source, output, cfg, audit_only=False):
         raise WorkflowError("Source SHA256 differs from declared snapshot")
     auditdir = output / "audit"
     auditdir.mkdir(exist_ok=True)
+
+    # Use disk-backed staging to keep the full source out of RAM.
     dbpath = output / "staging.sqlite"
     db = sqlite3.connect(dbpath)
     db.execute("PRAGMA cache_size=-32768")
     db.execute(
         "CREATE TABLE observations(station TEXT, day TEXT, ordinal INTEGER, record TEXT, PRIMARY KEY(station,day)) WITHOUT ROWID"
     )
+
+    # Track data quality, geographic coverage, and reporting-time evidence.
     counts = Counter()
     raw_nonblank = Counter()
     stations = set()
@@ -222,6 +251,8 @@ def prepare_data(source, output, cfg, audit_only=False):
     last_time = {}
     duplicate_log = (auditdir / "duplicate_exclusions.jsonl").open("w")
     opener = gzip.open if source.suffix == ".gz" else open
+
+    # Ingest raw rows first so duplicate handling uses original field strings.
     try:
         with opener(source, "rt", encoding="utf-8-sig", newline="") as handle:
             reader = csv.DictReader(handle)
@@ -257,6 +288,8 @@ def prepare_data(source, output, cfg, audit_only=False):
                         "INSERT INTO observations VALUES(?,?,?,?)",
                         (sid, day, ordinal, payload),
                     )
+
+                # Keep the first row and log every later identical or conflicting duplicate.
                 except sqlite3.IntegrityError:
                     first, pos = db.execute(
                         "SELECT record,ordinal FROM observations WHERE station=? AND day=?",
@@ -291,6 +324,8 @@ def prepare_data(source, output, cfg, audit_only=False):
         duplicate_log.close()
         writer = Writer(output / "forecast_examples.parquet")
         observations_writer = Writer(auditdir / "observations.parquet")
+
+        # Read stations in a stable order and process their dates independently.
         station_list = [
             r[0]
             for r in db.execute(
@@ -306,6 +341,8 @@ def prepare_data(source, output, cfg, audit_only=False):
                     (sid,),
                 ):
                     raw = json.loads(payload)
+
+                    # Clean retained measurements before features or audit totals use them.
                     r = clean_observation(raw, cfg)
                     records.append(r)
                     stations.add(sid)
@@ -345,6 +382,8 @@ def prepare_data(source, output, cfg, audit_only=False):
                             missing[name] += 1
                             if name not in TEMPS:
                                 cov["missing_" + name.lower()] += 1
+
+                    # Describe daily reporting clocks without treating them as predictors.
                     attrs = []
                     for name in TEMPS:
                         attr = r[name + "_attributes"]
@@ -378,6 +417,8 @@ def prepare_data(source, output, cfg, audit_only=False):
                         a["time_class"] in ("known_clock", "end_of_day_2400")
                         for a in attrs
                     ]
+
+                    # Compare the two temperature clocks only when their times are known.
                     label = (
                         (
                             "agree"
@@ -431,6 +472,8 @@ def prepare_data(source, output, cfg, audit_only=False):
                 obs = pd.DataFrame(sidecars)
                 obs["DATE"] = pd.to_datetime(obs.DATE)
                 observations_writer.write(obs)
+
+                # Build model examples only in full preparation mode.
                 if not audit_only:
                     examples = station_features(records, target_coverage)
                     writer.write(examples)
@@ -459,6 +502,8 @@ def prepare_data(source, output, cfg, audit_only=False):
         raise WorkflowError("Row count reconciliation failed")
     if not stations:
         raise WorkflowError("No source observations")
+
+    # Save coverage and timing sidecars independently of the model table.
     pd.DataFrame(coverage.values()).to_parquet(
         auditdir / "station_year_coverage.parquet", index=False
     )
@@ -477,6 +522,8 @@ def prepare_data(source, output, cfg, audit_only=False):
             for (s, e), v in sorted(transitions.items())
         ],
     )
+
+    # Aggregate station-year coverage into source-wide annual totals.
     yearly = {}
     for cov in coverage.values():
         y = cov["year"]
@@ -493,6 +540,8 @@ def prepare_data(source, output, cfg, audit_only=False):
         for name in ["station_days", "valid_tmin", "valid_tmax"]:
             a[name] += cov[name]
         a["stations"] += 1
+
+    # Collect cleaning counts, assumptions, and scientific checks in one audit.
     audit = {
         **{
             k: int(counts[k])
@@ -548,6 +597,7 @@ def prepare_data(source, output, cfg, audit_only=False):
         },
         "audit_only": audit_only,
     }
+    # Reconcile target exclusions separately from usable forecasting examples.
     if not audit_only:
         daily = {}
         for (day, kind), n in target_coverage.items():
@@ -593,6 +643,8 @@ def prepare_data(source, output, cfg, audit_only=False):
             != audit["forecast_examples"]
         ):
             raise WorkflowError("Forecast table count mismatch/no examples")
+
+    # Publish the audit only after table and exclusion counts reconcile.
     atomic_json(output / "audit_report.json", audit)
     dbpath.unlink()  # Only this attempt's owned staging file, after successful output.
     return audit
