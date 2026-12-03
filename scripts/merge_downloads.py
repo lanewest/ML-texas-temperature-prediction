@@ -1,4 +1,5 @@
 """Combine the original and eastern NOAA downloads into one compressed CSV."""
+
 import argparse
 import csv
 import gzip
@@ -16,7 +17,9 @@ def merge(sources, destination):
             writer = csv.writer(output)
             columns = None
             for source in sources:
-                with gzip.open(source, "rt", encoding="utf-8-sig", newline="") as handle:
+                with gzip.open(
+                    source, "rt", encoding="utf-8-sig", newline=""
+                ) as handle:
                     reader = csv.reader(handle)
                     header = next(reader)
                     if columns is None:
